@@ -123,6 +123,10 @@ namespace HUD
 		struct Baseline
 		{
 			bool   captured          = false;
+			bool   fromDefaultX      = false;
+			bool   fromDefaultY      = false;
+			bool   fromDefaultScaleX = false;
+			bool   fromDefaultScaleY = false;
 			double x                 = 0.0;
 			double y                 = 0.0;
 			double xScale            = 100.0;
@@ -130,6 +134,12 @@ namespace HUD
 			double rotation          = 0.0;
 			double alpha             = 100.0;
 			double lastAppliedAlpha  = -1.0;
+			bool   hasLastAppliedPos = false;
+			double lastAppliedX      = 0.0;
+			double lastAppliedY      = 0.0;
+			bool   hasLastAppliedScl = false;
+			double lastAppliedScaleX = 100.0;
+			double lastAppliedScaleY = 100.0;
 			bool   visible           = true;
 			bool   visModified       = false;
 			bool   alphaModified     = false;

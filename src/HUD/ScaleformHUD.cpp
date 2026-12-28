@@ -58,10 +58,17 @@ namespace
 	{
 		if (!a_movie)
 			return false;
+		// Walk members step by step so Scaleform does not spam GFxLog errors while playerWidget is still initializing
+		RE::GFxValue trueHud;
+		if (!a_movie->GetVariable(&trueHud, "_root.TrueHUD") || !trueHud.IsObject())
+			return false;
+		RE::GFxValue pw;
+		if (!trueHud.GetMember("playerWidget", &pw) || !pw.IsDisplayObject())
+			return false;
 		RE::GFxValue initVal;
 		RE::GFxValue maxHpVal;
-		return a_movie->GetVariable(&initVal, "_root.TrueHUD.playerWidget.bInitialized") && initVal.IsBool() && initVal.GetBool() &&
-		       a_movie->GetVariable(&maxHpVal, "_root.TrueHUD.playerWidget.maxHealth") && maxHpVal.IsNumber() && maxHpVal.GetNumber() > 0.0;
+		return pw.GetMember("bInitialized", &initVal) && initVal.IsBool() && initVal.GetBool() &&
+		       pw.GetMember("maxHealth", &maxHpVal) && maxHpVal.IsNumber() && maxHpVal.GetNumber() > 0.0;
 	}
 
 	bool ResolveClip(RE::GFxMovieView* a_movie, const char* a_path, const char* a_fallback, RE::GFxValue& a_out)

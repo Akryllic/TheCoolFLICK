@@ -3,7 +3,15 @@
 namespace
 {
 	constexpr int kModWidgetSettleFrames = 5;
-	constexpr int kMaxModWidgetInitWait  = 60;
+	constexpr int kMaxModWidgetInitWait  = 120;
+
+	bool IsAtDefaultStageOrigin(const RE::GFxValue::DisplayInfo& a_info)
+	{
+		return std::abs(a_info.GetX()) <= 0.5 &&
+		       std::abs(a_info.GetY()) <= 0.5 &&
+		       std::abs(a_info.GetXScale() - 100.0) <= 0.5 &&
+		       std::abs(a_info.GetYScale() - 100.0) <= 0.5;
+	}
 
 	bool IsBuiltInMenuName(std::string_view a_name)
 	{
@@ -154,12 +162,9 @@ namespace HUD
 
 	bool ScaleformHUD::IsModClipInitialized(const RE::GFxValue::DisplayInfo& a_info, bool a_parentVisible)
 	{
-		if (a_parentVisible && a_info.GetVisible() && a_info.GetAlpha() > 1.0)
-			return true;
-		return std::abs(a_info.GetX()) > 0.5 ||
-		       std::abs(a_info.GetY()) > 0.5 ||
-		       std::abs(a_info.GetXScale() - 100.0) > 0.5 ||
-		       std::abs(a_info.GetYScale() - 100.0) > 0.5;
+		(void)a_parentVisible;
+		// Flash clips start visible at (0, 0, 100%, 100%) before mod scripts apply real position and scale
+		return !IsAtDefaultStageOrigin(a_info);
 	}
 
 	bool ScaleformHUD::HasRestoreId(const std::vector<std::string>& a_restores, std::string_view a_id)
@@ -276,17 +281,51 @@ namespace HUD
 		const BaseHudOverride ov = hasOv ? ovIt->second : BaseHudOverride{};
 
 		if (!base.captured) {
-			base.captured      = true;
-			base.x             = a_liveInfo.GetX();
-			base.y             = a_liveInfo.GetY();
-			base.xScale        = std::abs(a_liveInfo.GetXScale()) > 0.01 ? a_liveInfo.GetXScale() : 100.0;
-			base.yScale        = std::abs(a_liveInfo.GetYScale()) > 0.01 ? a_liveInfo.GetYScale() : 100.0;
-			base.rotation      = a_liveInfo.GetRotation();
-			base.visible       = a_liveInfo.GetVisible();
-			base.alpha         = (base.visible && a_liveInfo.GetAlpha() >= 25.0) ? a_liveInfo.GetAlpha() : 100.0;
+			const bool atDefaultOrigin = IsAtDefaultStageOrigin(a_liveInfo);
+			base.captured              = true;
+			base.fromDefaultX          = atDefaultOrigin;
+			base.fromDefaultY          = atDefaultOrigin;
+			base.fromDefaultScaleX     = atDefaultOrigin;
+			base.fromDefaultScaleY     = atDefaultOrigin;
+			base.x                     = a_liveInfo.GetX();
+			base.y                     = a_liveInfo.GetY();
+			base.xScale                = std::abs(a_liveInfo.GetXScale()) > 0.01 ? a_liveInfo.GetXScale() : 100.0;
+			base.yScale                = std::abs(a_liveInfo.GetYScale()) > 0.01 ? a_liveInfo.GetYScale() : 100.0;
+			base.rotation              = a_liveInfo.GetRotation();
+			base.visible               = a_liveInfo.GetVisible();
+			base.alpha                 = (base.visible && a_liveInfo.GetAlpha() >= 25.0) ? a_liveInfo.GetAlpha() : 100.0;
 			// Do not latch WorldMapMode's temporary holder hide as the natural SkyUI holder baseline
 			base.holderVisible = a_flickHidHud ? true : holderLiveVis;
 		} else {
+			// Upgrade each default-origin axis independently if the owning mod finishes late post-load positioning or scaling across frames
+			if (base.fromDefaultX) {
+				const double lx = a_liveInfo.GetX();
+				if (std::abs(lx) > 0.5 && (!base.hasLastAppliedPos || std::abs(lx - base.lastAppliedX) > 0.5)) {
+					base.x            = lx;
+					base.fromDefaultX = false;
+				}
+			}
+			if (base.fromDefaultY) {
+				const double ly = a_liveInfo.GetY();
+				if (std::abs(ly) > 0.5 && (!base.hasLastAppliedPos || std::abs(ly - base.lastAppliedY) > 0.5)) {
+					base.y            = ly;
+					base.fromDefaultY = false;
+				}
+			}
+			if (base.fromDefaultScaleX) {
+				const double lsx = a_liveInfo.GetXScale();
+				if (std::abs(lsx) > 0.01 && std::abs(lsx - 100.0) > 0.5 && (!base.hasLastAppliedScl || std::abs(lsx - base.lastAppliedScaleX) > 0.5)) {
+					base.xScale            = lsx;
+					base.fromDefaultScaleX = false;
+				}
+			}
+			if (base.fromDefaultScaleY) {
+				const double lsy = a_liveInfo.GetYScale();
+				if (std::abs(lsy) > 0.01 && std::abs(lsy - 100.0) > 0.5 && (!base.hasLastAppliedScl || std::abs(lsy - base.lastAppliedScaleY) > 0.5)) {
+					base.yScale            = lsy;
+					base.fromDefaultScaleY = false;
+				}
+			}
 			// Refresh unmodified baseline fields from live state so external MCM/F10 edits and auto-hide transitions stay in sync
 			if (!ov.hasPos && !hasRestore) {
 				base.x = a_liveInfo.GetX();
@@ -319,11 +358,13 @@ namespace HUD
 			bool                      dropVisiblePrev   = false;
 			if (!ov.hasPos) {
 				restoreInfo.SetPosition(base.x, base.y);
-				anyRestore = true;
+				base.hasLastAppliedPos = false;
+				anyRestore             = true;
 			}
 			if (!ov.hasScale) {
 				restoreInfo.SetScale(base.xScale, base.yScale);
-				anyRestore = true;
+				base.hasLastAppliedScl = false;
+				anyRestore             = true;
 			}
 			if (!ov.hasRotation) {
 				restoreInfo.SetRotation(base.rotation);
@@ -400,6 +441,9 @@ namespace HUD
 			if (ov.hasPos) {
 				const double tx = base.x + ov.offsetX;
 				const double ty = base.y + ov.offsetY;
+				base.hasLastAppliedPos = true;
+				base.lastAppliedX      = tx;
+				base.lastAppliedY      = ty;
 				if (std::abs(a_liveInfo.GetX() - tx) > 0.01 || std::abs(a_liveInfo.GetY() - ty) > 0.01) {
 					apply.SetPosition(tx, ty);
 					anyWrite = true;
@@ -408,6 +452,9 @@ namespace HUD
 			if (ov.hasScale) {
 				const double tsx = base.xScale * ov.scaleX;
 				const double tsy = base.yScale * ov.scaleY;
+				base.hasLastAppliedScl = true;
+				base.lastAppliedScaleX = tsx;
+				base.lastAppliedScaleY = tsy;
 				if (std::abs(a_liveInfo.GetXScale() - tsx) > 0.01 || std::abs(a_liveInfo.GetYScale() - tsy) > 0.01) {
 					apply.SetScale(tsx, tsy);
 					anyWrite = true;

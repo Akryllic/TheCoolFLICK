@@ -118,7 +118,10 @@ namespace ImGui::Renderer
 		manager->ProcessPendingThemeRevert();
 
 		if (s_pendingFocusReset.exchange(false, std::memory_order_acq_rel)) {
-			GetIO().ClearInputKeys();
+			auto& io = GetIO();
+			io.ClearEventsQueue();
+			io.ClearInputKeys();
+			io.ClearInputMouse();
 			Input::Manager::GetSingleton()->ClearState();
 		}
 
@@ -251,9 +254,10 @@ namespace ImGui::Renderer
 	{
 		static LRESULT thunk(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 		{
-			// Defer focus-loss reset to the render thread so WndProc never blocks on frameLock
-			// or touches ImGui::GetIO() before initialisation.
-			if (uMsg == WM_KILLFOCUS && initialized.load(std::memory_order_acquire)) {
+			// Defer focus-change input reset to the render thread so WndProc never blocks on frameLock
+			// or leaves stale Alt/Shift/Ctrl modifier entries after Alt-Tab.
+			if ((uMsg == WM_KILLFOCUS || uMsg == WM_SETFOCUS || (uMsg == WM_ACTIVATEAPP && wParam == FALSE)) &&
+				initialized.load(std::memory_order_acquire)) {
 				s_pendingFocusReset.store(true, std::memory_order_release);
 			}
 

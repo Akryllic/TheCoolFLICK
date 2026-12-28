@@ -25,6 +25,12 @@ namespace Input
 		AsKey(KEY::kLeftControl), AsKey(KEY::kRightControl),
 		AsKey(KEY::kLeftAlt),     AsKey(KEY::kRightAlt)
 	};
+	static const std::uint32_t kPhysTrackedKbMods[] = {
+		AsKey(KEY::kLeftShift),   AsKey(KEY::kRightShift),
+		AsKey(KEY::kLeftControl), AsKey(KEY::kRightControl),
+		AsKey(KEY::kLeftAlt),     AsKey(KEY::kRightAlt),
+		AsKey(KEY::kLeftWin),     AsKey(KEY::kRightWin)
+	};
 	static const std::uint32_t GP_MODS[] = {
 		kGPBase + SKSE::InputMap::kGamepadButtonOffset_LEFT_SHOULDER,
 		kGPBase + SKSE::InputMap::kGamepadButtonOffset_RIGHT_SHOULDER,
@@ -34,6 +40,37 @@ namespace Input
 
 	namespace
 	{
+		int KeyboardModifierToVK(std::uint32_t a_unifiedKey) noexcept
+		{
+			switch (a_unifiedKey) {
+			case AsKey(KEY::kLeftShift):
+				return VK_LSHIFT;
+			case AsKey(KEY::kRightShift):
+				return VK_RSHIFT;
+			case AsKey(KEY::kLeftControl):
+				return VK_LCONTROL;
+			case AsKey(KEY::kRightControl):
+				return VK_RCONTROL;
+			case AsKey(KEY::kLeftAlt):
+				return VK_LMENU;
+			case AsKey(KEY::kRightAlt):
+				return VK_RMENU;
+			case AsKey(KEY::kLeftWin):
+				return VK_LWIN;
+			case AsKey(KEY::kRightWin):
+				return VK_RWIN;
+			default:
+				return 0;
+			}
+		}
+
+		// Verifies physical Windows key state for keyboard modifiers so stale cache entries from Alt-Tab or missed key-ups cannot stick.
+		bool IsPhysKeyboardModifierDown(std::uint32_t a_unifiedKey) noexcept
+		{
+			const int vk = KeyboardModifierToVK(a_unifiedKey);
+			return vk == 0 || (::GetAsyncKeyState(vk) & 0x8000) != 0;
+		}
+
 		struct MenuKey
 		{
 			ImGuiKey          key;
@@ -304,7 +341,9 @@ namespace Input
 	{
 		std::shared_lock lock(_dataLock);
 		auto             it = _keyStateCache.find(a_unifiedKey);
-		return it != _keyStateCache.end() && it->second > 0.0f;
+		if (it == _keyStateCache.end() || it->second <= 0.0f)
+			return false;
+		return IsPhysKeyboardModifierDown(a_unifiedKey);
 	}
 
 	void Manager::StartBinding(std::uint32_t k, std::int32_t m1, std::int32_t m2, bool disallowModifiers)
@@ -516,6 +555,9 @@ namespace Input
 				auto          it   = _keyStateCache.find(umod);
 				const float   val  = it != _keyStateCache.end() ? it->second : 0.0f;
 				isModDown          = (umod == kGP_LT || umod == kGP_RT) ? (val > 0.15f) : (val > 0.0f);
+				// Ignore stale cached keyboard modifiers left behind after Alt-Tab or missed key-up events
+				if (isModDown && !IsPhysKeyboardModifierDown(umod))
+					isModDown = false;
 			}
 
 			if (isModDown != (currentMod == req1 || currentMod == req2))
@@ -650,7 +692,9 @@ namespace Input
 	{
 		std::shared_lock lock(_dataLock);
 		auto             it = _keyStateCache.find(a_unifiedKey);
-		return it != _keyStateCache.end() ? it->second : 0.0f;
+		if (it == _keyStateCache.end() || it->second <= 0.0f)
+			return 0.0f;
+		return IsPhysKeyboardModifierDown(a_unifiedKey) ? it->second : 0.0f;
 	}
 
 	bool Manager::IsModifierPressed(FUCK::Modifier a_modifier) const
@@ -872,6 +916,14 @@ namespace Input
 					_keyStateCache[baseOffset + CUSTOM_RIGHT_STICK_X] = stick->xValue;
 					_keyStateCache[baseOffset + CUSTOM_RIGHT_STICK_Y] = stick->yValue;
 				}
+			}
+		}
+
+		// Evict stale keyboard modifier entries if their physical key was released outside DirectInput (e.g. Alt-Tab)
+		if (!_keyStateCache.empty()) {
+			for (const std::uint32_t mod : kPhysTrackedKbMods) {
+				if (auto it = _keyStateCache.find(mod); it != _keyStateCache.end() && !IsPhysKeyboardModifierDown(mod))
+					_keyStateCache.erase(it);
 			}
 		}
 	}
@@ -1273,15 +1325,43 @@ namespace Input
 				}
 			}
 
-			// Sync modifiers to ImGui
+			// Sync modifiers to ImGui and release any stale individual modifier keys left down after focus loss
 			if (passKeyboard) {
-				io.AddKeyEvent(ImGuiMod_Ctrl,  IsModifierPressed(FUCK::Modifier::kCtrl));
-				io.AddKeyEvent(ImGuiMod_Shift, IsModifierPressed(FUCK::Modifier::kShift));
-				io.AddKeyEvent(ImGuiMod_Alt,   IsModifierPressed(FUCK::Modifier::kAlt));
+				const bool ctrlDown  = IsModifierPressed(FUCK::Modifier::kCtrl);
+				const bool shiftDown = IsModifierPressed(FUCK::Modifier::kShift);
+				const bool altDown   = IsModifierPressed(FUCK::Modifier::kAlt);
+				const bool superDown = IsInputDown(AsKey(KEY::kLeftWin)) ||
+				                       IsInputDown(AsKey(KEY::kRightWin));
 
-				bool superDown = IsInputDown(AsKey(KEY::kLeftWin)) ||
-				                 IsInputDown(AsKey(KEY::kRightWin));
+				io.AddKeyEvent(ImGuiMod_Ctrl,  ctrlDown);
+				io.AddKeyEvent(ImGuiMod_Shift, shiftDown);
+				io.AddKeyEvent(ImGuiMod_Alt,   altDown);
 				io.AddKeyEvent(ImGuiMod_Super, superDown);
+
+				if (!ctrlDown) {
+					if (ImGui::IsKeyDown(ImGuiKey_LeftCtrl))
+						io.AddKeyEvent(ImGuiKey_LeftCtrl, false);
+					if (ImGui::IsKeyDown(ImGuiKey_RightCtrl))
+						io.AddKeyEvent(ImGuiKey_RightCtrl, false);
+				}
+				if (!shiftDown) {
+					if (ImGui::IsKeyDown(ImGuiKey_LeftShift))
+						io.AddKeyEvent(ImGuiKey_LeftShift, false);
+					if (ImGui::IsKeyDown(ImGuiKey_RightShift))
+						io.AddKeyEvent(ImGuiKey_RightShift, false);
+				}
+				if (!altDown) {
+					if (ImGui::IsKeyDown(ImGuiKey_LeftAlt))
+						io.AddKeyEvent(ImGuiKey_LeftAlt, false);
+					if (ImGui::IsKeyDown(ImGuiKey_RightAlt))
+						io.AddKeyEvent(ImGuiKey_RightAlt, false);
+				}
+				if (!superDown) {
+					if (ImGui::IsKeyDown(ImGuiKey_LeftSuper))
+						io.AddKeyEvent(ImGuiKey_LeftSuper, false);
+					if (ImGui::IsKeyDown(ImGuiKey_RightSuper))
+						io.AddKeyEvent(ImGuiKey_RightSuper, false);
+				}
 			}
 
 			// Sync OS hardware cursor to the virtual joystick cursor. Flat only:

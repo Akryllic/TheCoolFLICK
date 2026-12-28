@@ -879,12 +879,20 @@ void FUCKMan::ResetSettings()
 void FUCKMan::LoadSettings(const CSimpleIniA& a_ini)
 {
 	kSettingsFields.Load(a_ini, _cfg, _def);
+	// Honor legacy boolean bInjectSystemMenu when iInjectSystemMenu is absent in shipped settings.ini
+	if (!a_ini.GetValue("Settings", "iInjectSystemMenu", nullptr) && a_ini.GetValue("Settings", "bInjectSystemMenu", nullptr)) {
+		_cfg.injectSystemMenu = a_ini.GetBoolValue("Settings", "bInjectSystemMenu", false) ?
+		                            InjectSystemMenuType::kYes :
+		                            InjectSystemMenuType::kNo;
+	}
 	_cfg.userScale = std::clamp(_cfg.userScale, 0.5f, 2.0f);
 }
 
 void FUCKMan::SaveSettings(CSimpleIniA& a_ini)
 {
 	kSettingsFields.Save(a_ini, _cfg, _def);
+	// Prune the retired boolean key so restoring default iInjectSystemMenu cannot resurrect an old user override on next load
+	a_ini.Delete("Settings", "bInjectSystemMenu", true);
 }
 
 void FUCKMan::Save()

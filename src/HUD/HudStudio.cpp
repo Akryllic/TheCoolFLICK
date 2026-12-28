@@ -7,13 +7,13 @@
 
 namespace HUD
 {
-	void HudStudio::BeginFrame(bool a_menuOpen, bool a_editMode, const std::vector<EditableWindowView>& a_windows)
+	void HudStudio::BeginFrame(bool a_menuOpen, bool a_editMode, bool a_keepHudVisible, const std::vector<EditableWindowView>& a_windows)
 	{
 		_pluginViews = a_windows;
 		_activeGuides.clear();
 
 		auto* sf = ScaleformHUD::GetSingleton();
-		sf->SetUiActivity(a_menuOpen, a_editMode, _previewHidden);
+		sf->SetUiActivity(a_menuOpen, a_editMode, a_keepHudVisible, _previewHidden);
 		sf->FlushLayout(false);
 
 		if (a_menuOpen || a_editMode) {
@@ -357,9 +357,11 @@ namespace HUD
 				testRect(v.bodyMin, v.bodyMax);
 			}
 
-			// Snap against all non-selected Base HUD elements (skip children moving with a selected parent clip)
+			// Snap against active Base HUD elements (or all when Show All is enabled)
 			for (const auto& s : _baseSnaps) {
 				if (!s.present || IsSelected({ ItemKind::kBaseHud, s.id }) || IsBaseParentMoving(s.parentId))
+					continue;
+				if (!s.activelyVisible && !_previewHidden && !s.state.IsModified())
 					continue;
 				testRect(s.screenMin, s.screenMax);
 			}

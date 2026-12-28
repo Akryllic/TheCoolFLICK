@@ -47,7 +47,7 @@ namespace HUD
 	{
 	public:
 		// Called once per frame at the top of FUCKMan::Draw() before plugin windows draw
-		void BeginFrame(bool a_menuOpen, bool a_editMode, const std::vector<EditableWindowView>& a_windows);
+		void BeginFrame(bool a_menuOpen, bool a_editMode, bool a_keepHudVisible, const std::vector<EditableWindowView>& a_windows);
 
 		// Called by FUCK-Windows.cpp inside UpdateEditableWindow() for each kEditable plugin widget
 		void OnPluginWindowClick(const std::string& a_key, bool a_shiftHeld);
@@ -226,7 +226,7 @@ namespace HUD
 		int   _gridStep        = 0;     // 0=Off, 4, 8, 16
 		float _snapGap         = 8.0f;  // spacing gap in 1080p-scaled px
 		bool  _editBaseHud     = true;
-		bool  _previewHidden   = true;
+		bool  _previewHidden   = false;
 		bool  _showInspector   = true;
 		bool  _toolbarPosInit  = false;
 		bool  _inspectorPosInit = false;

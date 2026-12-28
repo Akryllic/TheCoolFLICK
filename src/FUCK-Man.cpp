@@ -707,7 +707,7 @@ void FUCKMan::OnPreLoadGame()
 		std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
 		_hudEditMode.store(false, std::memory_order_release);
 		HUD::HudStudio::GetSingleton()->OnPreLoadGame();
-		HUD::ScaleformHUD::GetSingleton()->SetUiActivity(false, false, false);
+		HUD::ScaleformHUD::GetSingleton()->SetUiActivity(false, false, false, false);
 		if (_isOpen.exchange(false, std::memory_order_acq_rel)) {
 			FUCK::AbortBinding();
 			if (_activeTool)
@@ -1136,7 +1136,7 @@ void FUCKMan::Close()
 	_hudEditMode.store(false, std::memory_order_release);
 	ClearEditableInteractions();
 	HUD::HudStudio::GetSingleton()->ClearInteractions();
-	HUD::ScaleformHUD::GetSingleton()->SetUiActivity(false, false, false);
+	HUD::ScaleformHUD::GetSingleton()->SetUiActivity(false, false, false, false);
 	HUD::ScaleformHUD::GetSingleton()->FlushLayout(true);
 
 	if (_activeTool)
@@ -1543,7 +1543,7 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 				editableViews.push_back(std::move(view));
 			}
 		}
-		HUD::HudStudio::GetSingleton()->BeginFrame(menuOpen, hudEditMode, editableViews);
+		HUD::HudStudio::GetSingleton()->BeginFrame(menuOpen, hudEditMode, _cfg.keepHudVisible, editableViews);
 	}
 
 	// Belongs on the exclusive-focus panel only.

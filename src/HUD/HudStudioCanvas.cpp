@@ -76,12 +76,56 @@ namespace HUD
 			                            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
 			bool anyHandleClaimed     = false;
 
-			for (const auto& snap : _baseSnaps) {
-				if (!snap.present)
-					continue;
-				const float w = snap.screenMax.x - snap.screenMin.x;
-				const float h = snap.screenMax.y - snap.screenMin.y;
+			auto isShownOnCanvas = [&](const BaseHudElementSnapshot& a_snap) -> bool {
+				if (!a_snap.present)
+					return false;
+				const float w = a_snap.screenMax.x - a_snap.screenMin.x;
+				const float h = a_snap.screenMax.y - a_snap.screenMin.y;
 				if (w < 2.0f || h < 2.0f)
+					return false;
+				const ItemRef ref{ ItemKind::kBaseHud, a_snap.id };
+				return a_snap.activelyVisible || _previewHidden || IsSelected(ref) || a_snap.state.IsModified();
+			};
+
+			// 3-tier hit priority: selected corner/rotate handle circle (2) > smallest body box (1) > rotate-stem reach corridor (0)
+			std::string bestHoverId;
+			int         bestTier      = -1;
+			float       bestHoverArea = FLT_MAX;
+			if (canvasHovered) {
+				const float handlePad = FUCK::Scale(6.0f);
+				const float rotDist   = FUCK::Scale(24.0f);
+				for (const auto& snap : _baseSnaps) {
+					if (!isShownOnCanvas(snap))
+						continue;
+					const ImVec2 oMin{ snap.screenMin.x - outline, snap.screenMin.y - outline };
+					const ImVec2 oMax{ snap.screenMax.x + outline, snap.screenMax.y + outline };
+					const float  cx      = (oMin.x + oMax.x) * 0.5f;
+					const bool   inBox   = io.MousePos.x >= oMin.x - handlePad && io.MousePos.x <= oMax.x + handlePad &&
+					                       io.MousePos.y >= oMin.y - handlePad && io.MousePos.y <= oMax.y + handlePad;
+					const float  rotDx   = io.MousePos.x - cx;
+					const float  rotDy   = io.MousePos.y - (oMin.y - rotDist);
+					const bool   onRot   = (rotDx * rotDx + rotDy * rotDy) <= (handlePad * handlePad);
+					const bool   inStem  = std::abs(rotDx) <= FUCK::Scale(10.0f) &&
+					                       io.MousePos.y >= oMin.y - rotDist - handlePad && io.MousePos.y <= oMin.y;
+					if (!inBox && !onRot && !inStem)
+						continue;
+
+					const bool isSel     = IsSelected({ ItemKind::kBaseHud, snap.id });
+					const bool onCorner  = (std::abs(io.MousePos.x - oMin.x) <= handlePad || std::abs(io.MousePos.x - oMax.x) <= handlePad) &&
+					                       (std::abs(io.MousePos.y - oMin.y) <= handlePad || std::abs(io.MousePos.y - oMax.y) <= handlePad);
+					const bool selHandle = isSel && !snap.state.locked && (onCorner || onRot);
+					const int  tier      = selHandle ? 2 : (inBox ? 1 : 0);
+					const float area     = (oMax.x - oMin.x) * (oMax.y - oMin.y);
+					if (tier > bestTier || (tier == bestTier && area < bestHoverArea)) {
+						bestTier      = tier;
+						bestHoverArea = area;
+						bestHoverId   = snap.id;
+					}
+				}
+			}
+
+			for (const auto& snap : _baseSnaps) {
+				if (!isShownOnCanvas(snap))
 					continue;
 
 				const ItemRef ref{ ItemKind::kBaseHud, snap.id };
@@ -95,30 +139,31 @@ namespace HUD
 
 				ImGui::PushID(snap.id.c_str());
 
-				// Allow resize/rotate handles to take hover priority over the body hit box
-				ImGui::SetCursorScreenPos(outMin);
-				ImGui::SetNextItemAllowOverlap();
-				ImGui::InvisibleButton("##BaseHit", { std::max(8.0f, outMax.x - outMin.x), std::max(8.0f, outMax.y - outMin.y) });
-				const bool hovered      = ImGui::IsItemHovered();
 				const bool handleActive = inter.resize.IsActive() || inter.rotate.active;
+				const bool isTopHit     = (bestHoverId == snap.id);
+				const bool boxHovered   = canvasHovered && isTopHit;
 
-				// Scaleform getBounds(_root) already returns an axis-aligned post-rotation box, so editor handles stay axis-aligned (0 deg).
-				// Geometric rect plus rotate-handle reach avoids AllowOverlap flicker and keeps the rotate handle reachable on hover.
-				const float handlePad  = FUCK::Scale(6.0f);
-				const bool  inBoxZone  = io.MousePos.x >= outMin.x - handlePad && io.MousePos.x <= outMax.x + handlePad &&
-				                         io.MousePos.y >= outMin.y - handlePad && io.MousePos.y <= outMax.y + handlePad;
-				const bool  inRotZone  = std::abs(io.MousePos.x - center.x) <= FUCK::Scale(14.0f) &&
-				                         io.MousePos.y >= outMin.y - FUCK::Scale(32.0f) && io.MousePos.y <= outMin.y;
-				const bool  boxHovered = canvasHovered && (inBoxZone || inRotZone);
+				// Only the smallest-area top-hit candidate submits ##BaseHit so overlapping selected items never deadlock hover
+				bool hovered = false;
+				if (isTopHit) {
+					ImGui::SetCursorScreenPos(outMin);
+					ImGui::SetNextItemAllowOverlap();
+					ImGui::InvisibleButton("##BaseHit", { std::max(8.0f, outMax.x - outMin.x), std::max(8.0f, outMax.y - outMin.y) });
+					hovered = ImGui::IsItemHovered();
+				}
 
 				const bool draggingThis = (_draggingBaseId == snap.id);
 				const bool busy         = draggingThis || handleActive;
 
-				const auto boundsState = (selected || busy)      ? FUCK::EditorBoundsState::kSelected :
-				                         (hovered || boxHovered) ? FUCK::EditorBoundsState::kHovered :
-				                                                   FUCK::EditorBoundsState::kNormal;
-
-				FUCK::DrawEditorBounds(outMin, outMax, boundsState, selected ? 2.0f : 1.0f, true, nullptr, 0.0f);
+				// Keep unselected base HUD elements visually quiet (thin parchment hairline, zero center crosshairs)
+				if (selected || busy || boxHovered) {
+					const auto boundsState = (selected || busy) ? FUCK::EditorBoundsState::kSelected : FUCK::EditorBoundsState::kHovered;
+					FUCK::DrawEditorBounds(outMin, outMax, boundsState, selected ? 2.0f : 1.25f, false, nullptr, 0.0f);
+				} else {
+					ImVec4 borderCol = ImGui::GetStyleColorVec4(ImGuiCol_Border);
+					borderCol.w      = snap.activelyVisible ? 0.32f : 0.18f;
+					dl->AddRect(outMin, outMax, ImGui::ColorConvertFloat4ToU32(borderCol), 0.0f, 0, 1.0f);
+				}
 
 				if (!locked && (selected || boxHovered || handleActive)) {
 					const bool canHitHandle = canvasHovered && !anyHandleClaimed && (selected || boxHovered);
@@ -174,12 +219,12 @@ namespace HUD
 					_openContextPopup = true;
 				}
 
-				if (hovered || selected || !snap.hasLiveBounds) {
+				if (boxHovered || selected) {
 					const std::string tag = locked ? std::format("{} {}", ICON_FA_LOCK, snap.label) : snap.label;
 					const ImVec2      tsz = ImGui::CalcTextSize(tag.c_str());
 					const ImVec2      tMin{ outMin.x, outMin.y - tsz.y - 4.0f * a_uiScale };
 					const ImVec2      tMax{ tMin.x + tsz.x + 8.0f * a_uiScale, outMin.y - 1.0f };
-					dl->AddRectFilled(tMin, tMax, IM_COL32(14, 16, 20, 210), 2.0f);
+					dl->AddRectFilled(tMin, tMax, IM_COL32(14, 16, 20, 215), 2.0f);
 					dl->AddText({ tMin.x + 4.0f * a_uiScale, tMin.y + 1.0f },
 						selected ? StudioAccentColor(1.0f) : IM_COL32(230, 234, 240, 235), tag.c_str());
 				}
@@ -265,7 +310,8 @@ namespace HUD
 				}
 				if (_editBaseHud) {
 					for (const auto& s : _baseSnaps) {
-						if (s.present && RectsOverlap(rMin, rMax, s.screenMin, s.screenMax)) {
+						const bool shown = s.present && (s.activelyVisible || _previewHidden || s.state.IsModified());
+						if (shown && RectsOverlap(rMin, rMax, s.screenMin, s.screenMax)) {
 							const ItemRef ref{ ItemKind::kBaseHud, s.id };
 							if (!IsSelected(ref))
 								_selection.push_back(ref);

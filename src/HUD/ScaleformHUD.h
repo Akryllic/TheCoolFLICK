@@ -36,8 +36,11 @@ namespace HUD
 		std::string     label;
 		std::string     category;
 		std::string     parentId;
-		bool            present       = false;
-		bool            hasLiveBounds = false;
+		bool            present         = false;
+		bool            hasLiveBounds   = false;
+		bool            activelyVisible = false;
+		bool            coreElement     = false;
+		bool            fromTrueHud     = false;
 		ImVec2          screenMin{ 0.0f, 0.0f };
 		ImVec2          screenMax{ 0.0f, 0.0f };
 		float           stageX       = 0.0f;
@@ -69,7 +72,7 @@ namespace HUD
 		void OnPreLoadGame();
 
 		// Driven from FUCKMan::Draw so AdvanceMovie stays on a single-atomic idle fast-path when inactive
-		void SetUiActivity(bool a_menuOpen, bool a_editMode, bool a_previewHidden);
+		void SetUiActivity(bool a_menuOpen, bool a_editMode, bool a_keepHudVisible, bool a_previewHidden);
 		bool IsPreviewHidden() const { return _previewHidden.load(std::memory_order_relaxed); }
 
 		// Thread-safe snapshot copy for render-thread HUD Studio & magnetic snapping
@@ -105,6 +108,13 @@ namespace HUD
 			const char* fallbackPath;
 			const char* parentPath;
 			const char* parentId;
+			const char* boundsPath;
+			const char* boundsFallbackPath;
+			const char* trueHudPath;
+			const char* trueHudParentPath;
+			const char* trueHudBoundsPath;
+			const char* trueHudBoundsFallbackPath;
+			bool        coreElement;
 			float       placeholderW;
 			float       placeholderH;
 		};
@@ -149,6 +159,7 @@ namespace HUD
 
 		std::atomic<bool>          _menuOpen{ false };
 		std::atomic<bool>          _editMode{ false };
+		std::atomic<bool>          _keepHudVisible{ false };
 		std::atomic<bool>          _previewHidden{ false };
 		std::atomic<bool>          _hasAnyOverride{ false };
 		std::atomic<bool>          _hasPendingRestore{ false };
@@ -156,12 +167,15 @@ namespace HUD
 		std::atomic<std::uint64_t> _publishedGen{ 0 };
 
 		// UI-thread-only state touched exclusively inside OnAdvanceMovie / OnPreLoadGame
-		const RE::GFxMovieView*    _lastMovie     = nullptr;
-		int                        _settleFrames  = 0;
-		bool                       _wasPreviewing = false;
-		std::uint64_t              _uiOverrideGen = 0;
+		const RE::GFxMovieView*    _lastMovie            = nullptr;
+		const RE::GFxMovieView*    _lastTrueHudMovie     = nullptr;
+		int                        _settleFrames         = 0;
+		bool                       _wasPreviewing        = false;
+		bool                       _trueHudForcedVisible = false;
+		std::uint64_t              _uiOverrideGen        = 0;
 		StringMap<BaseHudOverride> _uiOverrides;
 		StringMap<Baseline>        _baselines;
+		StringMap<bool>            _baselineIsTrueHud;
 		StringMap<PreviewBackup>   _previewBackups;
 	};
 }

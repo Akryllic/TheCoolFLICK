@@ -35,11 +35,17 @@ namespace HUD
 			ImGui::ExtendWindowPastBorder();
 
 			auto toggleBtn = [&](const char* a_label, bool a_active, const char* a_tt) -> bool {
-				if (a_active)
-					ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+				if (a_active) {
+					ImVec4 border = ImGui::GetStyleColorVec4(ImGuiCol_Border);
+					ImVec4 fill{ border.x * 0.28f, border.y * 0.28f, border.z * 0.28f, 0.92f };
+					ImVec4 hov{ border.x * 0.36f, border.y * 0.36f, border.z * 0.36f, 0.96f };
+					ImGui::PushStyleColor(ImGuiCol_Button, fill);
+					ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hov);
+					ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(border.x, border.y, border.z, 1.0f));
+				}
 				const bool clicked = ImGui::Button(a_label);
 				if (a_active)
-					ImGui::PopStyleColor();
+					ImGui::PopStyleColor(3);
 				if (a_tt)
 					FUCK::SetTooltip(a_tt);
 				return clicked;
@@ -72,7 +78,7 @@ namespace HUD
 				_editBaseHud = !_editBaseHud;
 
 			ImGui::SameLine();
-			if (toggleBtn(_previewHidden ? ICON_FA_EYE " Preview" : ICON_FA_EYE_SLASH " Preview", _previewHidden, "Temporarily reveal faded or hidden Base HUD elements while editing."))
+			if (toggleBtn(_previewHidden ? ICON_FA_EYE " Show All" : ICON_FA_EYE_SLASH " Show All", _previewHidden, "Show inactive or transient Base HUD elements (Subtitles, Quest Banner, Notifications, Enemy Health, etc.)."))
 				_previewHidden = !_previewHidden;
 
 			ImGui::SameLine();
@@ -114,18 +120,27 @@ namespace HUD
 		const float panelH = std::min(disp.y * 0.72f, 680.0f * a_uiScale);
 
 		if (!_inspectorPosInit) {
-			ImGui::SetNextWindowPos({ disp.x - panelW - 20.0f * a_uiScale, 74.0f * a_uiScale }, ImGuiCond_FirstUseEver);
+			ImGui::SetNextWindowPos({ disp.x - panelW - 20.0f * a_uiScale, 112.0f * a_uiScale }, ImGuiCond_FirstUseEver);
 			ImGui::SetNextWindowSize({ panelW, panelH }, ImGuiCond_FirstUseEver);
 			_inspectorPosInit = true;
 		}
 
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 10.0f * a_uiScale, 8.0f * a_uiScale });
 		const bool themedBg = ImGui::PushThemedWindowBg();
-		const bool visible  = ImGui::Begin("HUD Studio##FUCK_HudInspector", &_showInspector, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+		const bool visible  = ImGui::Begin("##FUCK_HudInspector", &_showInspector, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
 		ImGui::PopThemedWindowBg(themedBg);
 
 		if (visible) {
 			ImGui::ExtendWindowPastBorder();
+
+			// Custom themed header row matching F.U.C.K. window chrome (avoids invisible default title bar)
+			ImGui::TextUnformatted(ICON_FA_SLIDERS "  HUD Studio");
+			const float closeW = ImGui::CalcTextSize(ICON_FA_XMARK).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+			ImGui::SameLine(std::max(0.0f, ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - closeW));
+			if (ImGui::SmallButton(ICON_FA_XMARK "##CloseInspector"))
+				_showInspector = false;
+			ImGui::SeparatorThick();
+			ImGui::Spacing();
 
 			if (ImGui::BeginTabBar("##HudStudioTabs")) {
 				// Tab 1: Inspector
@@ -141,8 +156,14 @@ namespace HUD
 
 						ImGui::TextUnformatted(GetItemLabel(ref).c_str());
 						ImGui::SameLine();
-						ImGui::TextDisabled(ref.kind == ItemKind::kBaseHud ? "[Base HUD]" : "[HUD Widget]");
+						const char* kindTag = "[HUD Widget]";
+						if (ref.kind == ItemKind::kBaseHud) {
+							const auto* bs = FindBaseSnap(ref.key);
+							kindTag        = (bs && bs->fromTrueHud) ? "[TrueHUD]" : "[Base HUD]";
+						}
+						ImGui::TextDisabled("%s", kindTag);
 						ImGui::Separator();
+						ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.62f);
 
 						if (ref.kind == ItemKind::kPluginWindow) {
 							if (const auto* v = FindPluginView(ref.key); v && v->state) {
@@ -309,6 +330,7 @@ namespace HUD
 							}
 						}
 
+						ImGui::PopItemWidth();
 						ImGui::Spacing();
 						ImGui::Separator();
 						if (ImGui::Button("Center H"))

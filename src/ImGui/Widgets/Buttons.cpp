@@ -78,7 +78,7 @@ namespace ImGui
 			}
 
 			// Strip hidden ## IDs from the label before measuring text
-			std::string_view labelView(label);
+			std::string_view labelView(label ? label : "");
 			auto             doubleHash = labelView.find("##");
 			if (doubleHash != std::string_view::npos)
 				labelView = labelView.substr(0, doubleHash);
@@ -218,8 +218,10 @@ namespace ImGui
 			ImVec4 tint = GetHighlightTint(*a_toggle, true, false);
 			void*  tex  = *a_toggle ? iconFilled->srView.Get() : icon->srView.Get();
 
-			ImVec2 drawPos(std::floor(p.x), std::floor(p.y + offY));
-			window->DrawList->AddImage((ImTextureID)tex, drawPos, drawPos + ImVec2(iconW, iconH), ImVec2(0, 0), ImVec2(1, 1), ColorConvertFloat4ToU32(tint));
+			if (tex) {
+				ImVec2 drawPos(std::floor(p.x), std::floor(p.y + offY));
+				window->DrawList->AddImage((ImTextureID)tex, drawPos, drawPos + ImVec2(iconW, iconH), ImVec2(0, 0), ImVec2(1, 1), ColorConvertFloat4ToU32(tint));
+			}
 		};
 
 		AlignedWidgetLayout(label, alignFar, labelLeft, iconW, DrawContent, actualLayoutH);
@@ -326,8 +328,10 @@ namespace ImGui
 				// at full brightness, ticked or not, as CheckBox() draws it
 				const ImVec4 tint = GetHighlightTint(value, true, false);
 				void*        tex  = value ? iconFilled->srView.Get() : icon->srView.Get();
-				const ImVec2 drawPos(std::floor(middle - iconW * 0.5f), std::floor(row.Min.y + (rowH - iconH) * 0.5f));
-				window->DrawList->AddImage((ImTextureID)tex, drawPos, drawPos + ImVec2(iconW, iconH), ImVec2(0, 0), ImVec2(1, 1), ColorConvertFloat4ToU32(tint));
+				if (tex) {
+					const ImVec2 drawPos(std::floor(middle - iconW * 0.5f), std::floor(row.Min.y + (rowH - iconH) * 0.5f));
+					window->DrawList->AddImage((ImTextureID)tex, drawPos, drawPos + ImVec2(iconW, iconH), ImVec2(0, 0), ImVec2(1, 1), ColorConvertFloat4ToU32(tint));
+				}
 
 				if (a_tooltips && a_tooltips[c])
 					SetTooltipEx(a_tooltips[c]);
@@ -530,10 +534,11 @@ namespace ImGui
 
 	bool BeginTabItemEx(const char* label, ImGuiTabItemFlags flags)
 	{
-		ImGuiWindow* window     = GetCurrentWindow();
-		ImGuiID      id         = GetID(label);
-		ImGuiID      storageKey = GetID("##LastActiveTab");
-		ImGuiID      lastActive = window->StateStorage.GetInt(storageKey, 0);
+		ImGuiWindow*   window     = GetCurrentWindow();
+		ImGuiTabBar*   tabBar     = GImGui->CurrentTabBar;
+		ImGuiID        id         = GetID(label);
+		const ImGuiID  storageKey = tabBar ? ImHashStr("##LastActiveTab", 0, tabBar->ID) : GetID("##LastActiveTab");
+		ImGuiID        lastActive = window->StateStorage.GetInt(storageKey, 0);
 
 		bool  wasActive = (lastActive == id);
 		float scale     = GetDynamicWidgetScale();
@@ -551,6 +556,7 @@ namespace ImGui
 		float padX = 8.0f * scale;
 		PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padX, GetStyle().FramePadding.y));
 
+		const ImGuiID prevLastItemId = GImGui->LastItemData.ID;
 		window->DrawList->ChannelsSplit(2);
 		window->DrawList->ChannelsSetCurrent(1);
 
@@ -558,6 +564,12 @@ namespace ImGui
 
 		PopStyleVar();
 		PopStyleColor(6);  // Transparent text + 5 tab colours
+
+		// Bail cleanly if there is no active tab bar or BeginTabItem skipped adding the tab item
+		if (!tabBar || (!active && GImGui->LastItemData.ID == prevLastItemId)) {
+			window->DrawList->ChannelsMerge();
+			return active;
+		}
 
 		// Switch to background channel for custom border
 		window->DrawList->ChannelsSetCurrent(0);
@@ -702,8 +714,9 @@ namespace ImGui
 		ImVec2 pos = window->DC.CursorPos;
 		ImRect bb(pos, pos + logical_sz);
 
+		const ImGuiID btnId = window->GetID(label);
 		ItemSize(logical_sz);
-		if (!ItemAdd(bb, window->GetID(label)))
+		if (!ItemAdd(bb, btnId))
 			return false;
 
 		// Shift visual rect vertically to centre it cleanly and strictly align to pixel boundaries
@@ -711,11 +724,11 @@ namespace ImGui
 		ImRect bbVisual(std::floor(pos.x), std::floor(pos.y + offY), std::floor(pos.x + width), std::floor(pos.y + offY + visualH));
 
 		bool h, held;
-		bool p = ButtonBehavior(bb, window->GetID(label), &h, &held);
+		bool p = ButtonBehavior(bb, btnId, &h, &held);
 
 		// Background stays solid; hover feedback is handled by the Border, which a selected button keeps lit
 		AddThemedRectFilled(window->DrawList, bbVisual, GetColorU32(ImGuiCol_Button), rounding);
-		DrawWidgetBorder(window->DrawList, bbVisual, h || held || selected, rounding);
+		DrawWidgetBorder(window->DrawList, bbVisual, h || held || selected || IsWidgetFocused(btnId), rounding);
 
 		// Centred, then nudged by the theme. An icon alone is centred by its own drawing, as icons sit on the middle of the text's
 		// capitals, which is above the middle of the line the text is centred by
@@ -821,8 +834,10 @@ namespace ImGui
 			// Always at full brightness, as the label is what lights up
 			ImVec4 tint = GetHighlightTint(true, true, false);
 
-			ImVec2 drawPos(std::floor(p.x), std::floor(p.y + offY));
-			window->DrawList->AddImage((ImTextureID)tex, drawPos, drawPos + size, ImVec2(0, 0), ImVec2(1, 1), ColorConvertFloat4ToU32(tint));
+			if (tex) {
+				ImVec2 drawPos(std::floor(p.x), std::floor(p.y + offY));
+				window->DrawList->AddImage((ImTextureID)tex, drawPos, drawPos + size, ImVec2(0, 0), ImVec2(1, 1), ColorConvertFloat4ToU32(tint));
+			}
 		};
 
 		AlignedWidgetLayout(label, alignFar, labelLeft, size.x, DrawContent, actualLayoutH, true, true);
@@ -960,21 +975,21 @@ namespace ImGui
 				ImVec2 drawPos(std::floor(currentX), std::floor(p.y + offY + visualNudgeY));
 
 				if (item.type == RenderItem::kIcon) {
-					ImVec4 flashCol = GetUserStyleColorVec4(USER_STYLE::kWidgetFlash);
-					flashCol.w      = 0.4f + (0.6f * (float)fabs(sin(GetTime() * 5.0f)));
-					ImVec4 tint     = flashing ? flashCol : GetHighlightTint(true, true, false);
+					if (auto* srv = item.icon->srView.Get()) {
+						ImVec4 flashCol = GetUserStyleColorVec4(USER_STYLE::kWidgetFlash);
+						flashCol.w      = 0.4f + (0.6f * (float)fabs(sin(GetTime() * 5.0f)));
+						ImVec4 tint     = flashing ? flashCol : GetHighlightTint(true, true, false);
 
-					// Draw graphic natively
-					window->DrawList->AddImage((ImTextureID)item.icon->srView.Get(), drawPos, drawPos + item.size, ImVec2(0, 0), ImVec2(1, 1), ColorConvertFloat4ToU32(tint));
+						window->DrawList->AddImage((ImTextureID)srv, drawPos, drawPos + item.size, ImVec2(0, 0), ImVec2(1, 1), ColorConvertFloat4ToU32(tint));
+					}
 				} else {
 					// Draw text manually to prevent ImGui from advancing the cursor and breaking the inline layout
 					window->DrawList->AddText(GetFont(), GetFontSize(), drawPos, GetColorU32(ImGuiCol_TextDisabled), item.text);
 				}
 			}
 
-			// Restore the cursor position to sit exactly at the edge of the required content width
-			SetCursorPosX(p.x + contentWidth);
-			SetCursorPosY(p.y);
+			// Restore the screen-space cursor position to sit at the edge of the required content width
+			SetCursorScreenPos(ImVec2(p.x + contentWidth, p.y));
 		};
 
 		AlignedWidgetLayout(label, alignFar, labelLeft, contentWidth, DrawContent, actualLayoutH, alwaysHighlight);
@@ -1132,6 +1147,7 @@ namespace ImGui
 		} else if (a_desc.state == FUCK::ImageState::kLoading) {
 			const float radius = mark * 0.4f;
 			const float start  = static_cast<float>(GetTime()) * 6.0f;
+			drawList->PathClear();
 			drawList->PathArcTo(centre, radius, start, start + IM_PI * 1.5f, 24);
 			drawList->PathStroke(faint, ImDrawFlags_None, line * 2.0f);
 		} else if (a_desc.state == FUCK::ImageState::kFailed) {

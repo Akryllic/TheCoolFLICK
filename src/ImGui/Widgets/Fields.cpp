@@ -39,7 +39,13 @@ namespace ImGui
 
 	struct ComboFilterState
 	{
-		char pattern[256] = { 0 };
+		char             pattern[256] = { 0 };
+		std::string      cachedPattern;
+		std::size_t      cachedItemCount = 0;
+		std::uint64_t    cachedItemsSig  = 0;
+		std::uint64_t    cachedFavsSig   = 0;
+		bool             cacheValid      = false;
+		std::vector<int> displayIndices;
 	};
 
 	static Map<ImGuiID, ComboFilterState>                  s_comboFilterStates;
@@ -107,6 +113,9 @@ namespace ImGui
 		PushStyleVar(ImGuiStyleVar_FramePadding, { padX, padY });
 		PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);  // Prevents double frame
 		PushStyleVar(ImGuiStyleVar_FrameRounding, GetFrameRounding());
+
+		if (!label || !current_item)
+			return false;
 
 		const bool  isHidden = std::string_view(label).starts_with("##");
 		std::string idStr    = isHidden ? std::string(label) : std::format("##{}", label);
@@ -200,7 +209,8 @@ namespace ImGui
 		if (IsWindowAppearing())
 			SetKeyboardFocusHere();
 
-		auto& pattern        = s_comboFilterStates[id].pattern;
+		auto& filterState    = s_comboFilterStates[id];
+		auto& pattern        = filterState.pattern;
 		bool  isInputFocused = false;
 		SetNextItemWidth(GetContentRegionAvail().x);
 		FilterBoxImpl("##filter", nullptr, pattern, sizeof(pattern), ImGuiInputTextFlags_AutoSelectAll, &isInputFocused);
@@ -216,9 +226,8 @@ namespace ImGui
 			}
 		}
 
-		std::vector<int> displayIndices;
-		bool             filtering      = pattern[0] != '\0';
-		const bool       has_favourites = a_favourites != nullptr;
+		const bool filtering      = pattern[0] != '\0';
+		const bool has_favourites = a_favourites != nullptr;
 
 		// The badges' slot, as wide as the widest of their icons for the row's height, kept at every row's end whenever any row has one,
 		// so the badges and the favourite stars beside them line up down the list whichever rows have them
@@ -231,74 +240,118 @@ namespace ImGui
 				badgeAspect = std::max(badgeAspect, icon->imageSize.x / icon->imageSize.y);
 		}
 
-		if (filtering) {
-			std::string        lowerFilter = clib_util::string::tolower(pattern);
-			static std::string lowerItemBuffer;
+		// Compute lightweight signatures to avoid re-running rapidfuzz/stable_sort every frame while popup is open
+		const auto hashSample = [&](std::span<const std::string> a_items) {
+			std::uint64_t h = a_items.size() * 0x9E3779B97F4A7C15ull;
+			if (!a_items.empty()) {
+				h ^= string_hash{}(a_items.front()) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+				h ^= string_hash{}(a_items[a_items.size() / 2]) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+				h ^= string_hash{}(a_items.back()) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+			}
+			return h;
+		};
+		const auto hashFavs = [&](const Set<std::string>* a_favs) {
+			if (!a_favs)
+				return 0ull;
+			std::uint64_t h = (a_favs->size() + 1) * 0xBF58476D1CE4E5B9ull;
+			for (const auto& f : *a_favs)
+				h ^= string_hash{}(f);
+			return h;
+		};
 
-			std::vector<std::pair<int, double>> scoredItems;
-			for (int i = 0; i < static_cast<int>(items.size()); i++) {
-				if (items[i].find("##NOFILTER") != std::string::npos || items[i].starts_with("##HEADER:")) {
-					continue;
+		const std::uint64_t itemsSig = hashSample(items);
+		const std::uint64_t favsSig  = hashFavs(a_favourites);
+		const bool          needRebuild =
+			!filterState.cacheValid ||
+			IsWindowAppearing() ||
+			filterState.cachedItemCount != items.size() ||
+			filterState.cachedItemsSig != itemsSig ||
+			filterState.cachedFavsSig != favsSig ||
+			filterState.cachedPattern != pattern;
+
+		if (needRebuild) {
+			filterState.displayIndices.clear();
+			filterState.cachedPattern   = pattern;
+			filterState.cachedItemCount = items.size();
+			filterState.cachedItemsSig  = itemsSig;
+			filterState.cachedFavsSig   = favsSig;
+			filterState.cacheValid      = true;
+
+			if (filtering) {
+				std::string        lowerFilter = clib_util::string::tolower(pattern);
+				static std::string lowerItemBuffer;
+
+				std::vector<std::pair<int, double>> scoredItems;
+				for (int i = 0; i < static_cast<int>(items.size()); i++) {
+					if (items[i].find("##NOFILTER") != std::string::npos || items[i].starts_with("##HEADER:")) {
+						continue;
+					}
+
+					lowerItemBuffer = items[i];
+					std::transform(lowerItemBuffer.begin(), lowerItemBuffer.end(), lowerItemBuffer.begin(),
+						[](unsigned char c) { return static_cast<unsigned char>(std::tolower(c)); });
+
+					auto score = rapidfuzz::fuzz::partial_token_ratio(lowerFilter, lowerItemBuffer);
+
+					if (score >= 65.0)
+						scoredItems.push_back({ i, score });
 				}
 
-				lowerItemBuffer = items[i];
-				std::transform(lowerItemBuffer.begin(), lowerItemBuffer.end(), lowerItemBuffer.begin(),
-					[](unsigned char c) { return static_cast<unsigned char>(std::tolower(c)); });
+				std::ranges::sort(scoredItems, [&](const auto& a, const auto& b) {
+					if (std::abs(a.second - b.second) < 0.0001) {
+						if (has_favourites) {
+							bool a_fav = a_favourites->contains(items[a.first]);
+							bool b_fav = a_favourites->contains(items[b.first]);
+							if (a_fav != b_fav)
+								return a_fav > b_fav;
+						}
+						return a.first < b.first;
+					}
+					return a.second > b.second;
+				});
 
-				auto score = rapidfuzz::fuzz::partial_token_ratio(lowerFilter, lowerItemBuffer);
+				filterState.displayIndices.reserve(scoredItems.size());
+				for (const auto& pair : scoredItems) {
+					filterState.displayIndices.push_back(pair.first);
+				}
+			} else {
+				filterState.displayIndices.reserve(items.size());
+				for (int i = 0; i < static_cast<int>(items.size()); i++) {
+					filterState.displayIndices.push_back(i);
+				}
 
-				if (score >= 65.0)
-					scoredItems.push_back({ i, score });
-			}
+				if (has_favourites) {
+					std::stable_sort(filterState.displayIndices.begin(), filterState.displayIndices.end(), [&](int a, int b) {
+						bool a_noFilter = items[a].find("##NOFILTER") != std::string::npos;
+						bool b_noFilter = items[b].find("##NOFILTER") != std::string::npos;
+						if (a_noFilter != b_noFilter)
+							return a_noFilter > b_noFilter;
 
-			std::ranges::sort(scoredItems, [&](const auto& a, const auto& b) {
-				if (std::abs(a.second - b.second) < 0.0001) {
-					if (has_favourites) {
-						bool a_fav = a_favourites->contains(items[a.first]);
-						bool b_fav = a_favourites->contains(items[b.first]);
+						bool a_fav = a_favourites->contains(items[a]);
+						bool b_fav = a_favourites->contains(items[b]);
 						if (a_fav != b_fav)
 							return a_fav > b_fav;
-					}
-					return a.first < b.first;
+
+						return false;
+					});
 				}
-				return a.second > b.second;
-			});
-
-			displayIndices.reserve(scoredItems.size());
-			for (const auto& pair : scoredItems) {
-				displayIndices.push_back(pair.first);
-			}
-		} else {
-			displayIndices.reserve(items.size());
-			for (int i = 0; i < static_cast<int>(items.size()); i++) {
-				displayIndices.push_back(i);
-			}
-
-			if (has_favourites) {
-				std::stable_sort(displayIndices.begin(), displayIndices.end(), [&](int a, int b) {
-					bool a_noFilter = items[a].find("##NOFILTER") != std::string::npos;
-					bool b_noFilter = items[b].find("##NOFILTER") != std::string::npos;
-					if (a_noFilter != b_noFilter)
-						return a_noFilter > b_noFilter;
-
-					bool a_fav = a_favourites->contains(items[a]);
-					bool b_fav = a_favourites->contains(items[b]);
-					if (a_fav != b_fav)
-						return a_fav > b_fav;
-
-					return false;
-				});
 			}
 		}
 
-		bool changed    = false;
-		int  show_count = static_cast<int>(displayIndices.size());
+		const auto& displayIndices = filterState.displayIndices;
+		bool        changed        = false;
+		int         show_count     = static_cast<int>(displayIndices.size());
 
 		if (enterPressed && show_count > 0) {
-			*current_item = displayIndices[0];
-			changed       = true;
-			CloseCurrentPopup();
-			PlayAudio(Audio::kFocus);
+			for (const int idx : displayIndices) {
+				if (!items[idx].starts_with("##HEADER:")) {
+					*current_item = idx;
+					changed       = true;
+					CloseCurrentPopup();
+					PlayAudio(Audio::kFocus);
+					break;
+				}
+			}
 		} else if (IsKeyPressed(ImGuiKey_Escape, false) || IsKeyPressed(ImGuiKey_NavGamepadCancel, false)) {
 			CloseCurrentPopup();
 			PlayAudio(Audio::kCancel);
@@ -794,6 +847,9 @@ namespace ImGui
 
 	bool ComboForm(const char* label, RE::FormID* currentFormID, RE::FormType formType)
 	{
+		if (!label || !currentFormID)
+			return false;
+
 		// Caches forms based on requested type to prevent continuous expensive lookups
 		ImGuiID id       = GetID(label);
 		ImGuiID cacheKey = ImHashData(&formType, sizeof(formType), id);
@@ -801,7 +857,7 @@ namespace ImGui
 		auto [it, inserted] = s_FormCaches.try_emplace(cacheKey, label);
 		it->second.InitForms(formType);
 
-		if (currentFormID && *currentFormID != 0) {
+		if (*currentFormID != 0) {
 			it->second.Sync(*currentFormID);
 		}
 
@@ -819,13 +875,16 @@ namespace ImGui
 
 	bool ComboFormStr(const char* label, std::string* currentEdid, RE::FormType formType)
 	{
+		if (!label || !currentEdid)
+			return false;
+
 		ImGuiID id       = GetID(label);
 		ImGuiID cacheKey = ImHashData(&formType, sizeof(formType), id);
 
 		auto [it, inserted] = s_FormCaches.try_emplace(cacheKey, label);
 		it->second.InitForms(formType);
 
-		if (currentEdid && !currentEdid->empty()) {
+		if (!currentEdid->empty()) {
 			it->second.Sync(*currentEdid);
 		}
 

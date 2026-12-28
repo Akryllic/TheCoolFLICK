@@ -139,6 +139,7 @@ namespace ImGui
 		const std::vector<std::string>& GetPresets();
 
 		void OnStyleRefresh();
+		void ApplyStyleToCurrentContext();
 		void RefreshStyle();
 
 		Style user;
@@ -155,24 +156,25 @@ namespace ImGui
 		std::string ToString(const T& a_style, bool a_hex);
 
 		// Cached U32
-		ImU32 textHeaderU32;
-		ImU32 navHighlightU32;
-		ImU32 frameBG_WidgetU32;
-		ImU32 frameBG_WidgetActiveU32;
-		ImU32 tabBorderU32;
-		ImU32 tabBorderActiveU32;
-		ImU32 widgetFlashU32;
-		ImU32 iconDisabledU32;
-		ImU32 gridLinesU32;
-		ImU32 widgetBorderU32;
-		ImU32 widgetBorderActiveU32;
-		ImU32 toggleRailFilledU32;
-		ImU32 toggleKnobU32;
-		ImU32 widgetToggleActiveU32;
-		ImU32 scrollbarBGU32;
+		ImU32 textHeaderU32{ 0 };
+		ImU32 navHighlightU32{ 0 };
+		ImU32 frameBG_WidgetU32{ 0 };
+		ImU32 frameBG_WidgetActiveU32{ 0 };
+		ImU32 tabBorderU32{ 0 };
+		ImU32 tabBorderActiveU32{ 0 };
+		ImU32 widgetFlashU32{ 0 };
+		ImU32 iconDisabledU32{ 0 };
+		ImU32 gridLinesU32{ 0 };
+		ImU32 widgetBorderU32{ 0 };
+		ImU32 widgetBorderActiveU32{ 0 };
+		ImU32 toggleRailFilledU32{ 0 };
+		ImU32 toggleKnobU32{ 0 };
+		ImU32 widgetToggleActiveU32{ 0 };
+		ImU32 scrollbarBGU32{ 0 };
 
-		bool        refreshStyle{ false };
-		std::string currentPresetName{ "" };
+		std::atomic<bool> refreshStyle{ false };
+		bool              presetsScanned{ false };
+		std::string       currentPresetName{ "" };
 
 		std::vector<std::string> cachedPresets;
 	};
@@ -199,17 +201,25 @@ namespace ImGui
 			boost::smatch hex_matches;
 
 			if (boost::regex_match(a_str, rgb_matches, rgb_pattern)) {
-				auto red   = std::stoi(rgb_matches[1]);
-				auto green = std::stoi(rgb_matches[2]);
-				auto blue  = std::stoi(rgb_matches[3]);
-				auto alpha = std::stoi(rgb_matches[4]);
-				return { { red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f }, false };
+				try {
+					auto red   = std::clamp(std::stoi(rgb_matches[1]), 0, 255);
+					auto green = std::clamp(std::stoi(rgb_matches[2]), 0, 255);
+					auto blue  = std::clamp(std::stoi(rgb_matches[3]), 0, 255);
+					auto alpha = std::clamp(std::stoi(rgb_matches[4]), 0, 255);
+					return { { red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f }, false };
+				} catch (const std::exception&) {
+					return { T(), false };
+				}
 			} else if (boost::regex_match(a_str, hex_matches, hex_pattern)) {
-				auto red   = std::stoi(hex_matches[1], 0, 16);
-				auto green = std::stoi(hex_matches[2], 0, 16);
-				auto blue  = std::stoi(hex_matches[3], 0, 16);
-				auto alpha = std::stoi(hex_matches[4], 0, 16);
-				return { { red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f }, true };
+				try {
+					auto red   = std::stoi(hex_matches[1], 0, 16);
+					auto green = std::stoi(hex_matches[2], 0, 16);
+					auto blue  = std::stoi(hex_matches[3], 0, 16);
+					auto alpha = std::stoi(hex_matches[4], 0, 16);
+					return { { red / 255.0f, green / 255.0f, blue / 255.0f, alpha / 255.0f }, true };
+				} catch (const std::exception&) {
+					return { T(), false };
+				}
 			}
 			return { T(), false };
 		} else if constexpr (std::is_same_v<ImVec2, T>) {
@@ -217,9 +227,14 @@ namespace ImGui
 			static boost::regex vec2_pattern("(-?[0-9\\.]+),(-?[0-9\\.]+)");
 			boost::smatch       matches;
 			if (boost::regex_match(a_str, matches, vec2_pattern)) {
-				auto x = std::stof(matches[1]);
-				auto y = std::stof(matches[2]);
-				return { { x, y }, false };
+				try {
+					auto x = std::stof(matches[1]);
+					auto y = std::stof(matches[2]);
+					if (std::isfinite(x) && std::isfinite(y))
+						return { { x, y }, false };
+				} catch (const std::exception&) {
+					return { T(), false };
+				}
 			}
 			return { T(), false };
 		} else {
@@ -235,14 +250,17 @@ namespace ImGui
 		} else if constexpr (std::is_same_v<bool, T>) {
 			return a_style ? "true" : "false";
 		} else if constexpr (std::is_same_v<ImVec4, T>) {
+			const auto toByte = [](float a_v) -> std::uint8_t {
+				return static_cast<std::uint8_t>(std::clamp(a_v, 0.0f, 1.0f) * 255.0f + 0.5f);
+			};
 			if (a_hex) {
 				return std::format("#{:02X}{:02X}{:02X}{:02X}",
-					std::uint8_t(255.0f * a_style.x), std::uint8_t(255.0f * a_style.y),
-					std::uint8_t(255.0f * a_style.z), std::uint8_t(255.0f * a_style.w));
+					toByte(a_style.x), toByte(a_style.y),
+					toByte(a_style.z), toByte(a_style.w));
 			}
 			return std::format("{},{},{},{}",
-				std::uint8_t(255.0f * a_style.x), std::uint8_t(255.0f * a_style.y),
-				std::uint8_t(255.0f * a_style.z), std::uint8_t(255.0f * a_style.w));
+				toByte(a_style.x), toByte(a_style.y),
+				toByte(a_style.z), toByte(a_style.w));
 		} else if constexpr (std::is_same_v<ImVec2, T>) {
 			return std::format("{:.3f},{:.3f}", a_style.x, a_style.y);
 		} else {

@@ -59,9 +59,11 @@ namespace ImGui
 					a_actor = RE::PlayerCharacter::GetSingleton();
 				}
 				edids.clear();
-				for (auto& [edid, idle] : edidForms) {
-					if (a_actor->CanUseIdle(idle) && idle->CheckConditions(a_actor, nullptr, false)) {
-						edids.push_back(edid);
+				if (a_actor) {
+					for (auto& [edid, idle] : edidForms) {
+						if (idle && a_actor->CanUseIdle(idle) && idle->CheckConditions(a_actor, nullptr, false)) {
+							edids.push_back(edid);
+						}
 					}
 				}
 				SortForms();
@@ -85,8 +87,8 @@ namespace ImGui
 			index = 0;
 
 			if constexpr (std::is_same_v<T, RE::TESWeather>) {
-				if (auto currentWeather = RE::Sky::GetSingleton()->currentWeather) {
-					if (const auto it = std::ranges::find(edids, clib_util::editorID::get_editorID(currentWeather)); it != edids.end()) {
+				if (auto sky = RE::Sky::GetSingleton(); sky && sky->currentWeather) {
+					if (const auto it = std::ranges::find(edids, clib_util::editorID::get_editorID(sky->currentWeather)); it != edids.end()) {
 						index = static_cast<std::int32_t>(std::distance(edids.begin(), it));
 					}
 				}
@@ -105,8 +107,12 @@ namespace ImGui
 
 		bool Sync(RE::FormID a_formID)
 		{
+			if (index >= 0 && static_cast<std::size_t>(index) < edids.size()) {
+				if (auto it = edidForms.find(edids[index]); it != edidForms.end() && it->second && it->second->GetFormID() == a_formID)
+					return true;
+			}
 			for (size_t i = 0; i < edids.size(); ++i) {
-				if (edidForms[edids[i]]->GetFormID() == a_formID) {
+				if (auto it = edidForms.find(edids[i]); it != edidForms.end() && it->second && it->second->GetFormID() == a_formID) {
 					index = static_cast<std::int32_t>(i);
 					return true;
 				}
@@ -117,6 +123,8 @@ namespace ImGui
 		// OVERLOAD: Sync by EditorID string (Case-Insensitive)
 		bool Sync(const std::string& a_edid)
 		{
+			if (index >= 0 && static_cast<std::size_t>(index) < edids.size() && _stricmp(edids[index].c_str(), a_edid.c_str()) == 0)
+				return true;
 			for (size_t i = 0; i < edids.size(); ++i) {
 				if (_stricmp(edids[i].c_str(), a_edid.c_str()) == 0) {
 					index = static_cast<std::int32_t>(i);
@@ -132,7 +140,10 @@ namespace ImGui
 			if (ComboWithFilter("##forms", &index, edids, -1, a_favourites, a_favToggled)) {
 				// avoid losing focus
 				SetKeyboardFocusHere(-1);
-				return edidForms.find(edids[index])->second;
+				if (index >= 0 && static_cast<std::size_t>(index) < edids.size()) {
+					if (auto it = edidForms.find(edids[index]); it != edidForms.end())
+						return it->second;
+				}
 			}
 			return nullptr;
 		}
@@ -235,21 +246,32 @@ namespace ImGui
 			}
 		}
 
+		std::string ModKeyForIndex(std::size_t a_idx) const
+		{
+			if (a_idx == 0)
+				return std::string(allMods);
+			if (a_idx == 1)
+				return std::string(favForms);
+			if (containsFF && a_idx == modNames.size() - 1)
+				return std::string(ffForms);
+			return modNames[a_idx];
+		}
+
 		void Sync(RE::FormID a_formID)
 		{
 			if (a_formID == 0)
 				return;
 
 			// Check the currently active mod list first (fast path)
-			if (modNameForms[curMod].Sync(a_formID))
+			if (auto curIt = modNameForms.find(curMod); curIt != modNameForms.end() && curIt->second.Sync(a_formID))
 				return;
 
-			// Otherwise, search all mod lists
+			// Otherwise, search canonical mod keys without inserting translated display labels into modNameForms
 			for (size_t i = 0; i < modNames.size(); ++i) {
-				const auto& mod = modNames[i];
-				if (modNameForms[mod].Sync(a_formID)) {
+				const std::string key = ModKeyForIndex(i);
+				if (auto it = modNameForms.find(key); it != modNameForms.end() && it->second.Sync(a_formID)) {
 					index  = static_cast<std::int32_t>(i);
-					curMod = mod;
+					curMod = key;
 					return;
 				}
 			}
@@ -262,15 +284,15 @@ namespace ImGui
 				return;
 
 			// Check the currently active mod list first
-			if (modNameForms[curMod].Sync(a_edid))
+			if (auto curIt = modNameForms.find(curMod); curIt != modNameForms.end() && curIt->second.Sync(a_edid))
 				return;
 
-			// Otherwise, search all mod lists
+			// Otherwise, search canonical mod keys without inserting translated display labels into modNameForms
 			for (size_t i = 0; i < modNames.size(); ++i) {
-				const auto& mod = modNames[i];
-				if (modNameForms[mod].Sync(a_edid)) {
+				const std::string key = ModKeyForIndex(i);
+				if (auto it = modNameForms.find(key); it != modNameForms.end() && it->second.Sync(a_edid)) {
 					index  = static_cast<std::int32_t>(i);
-					curMod = mod;
+					curMod = key;
 					return;
 				}
 			}

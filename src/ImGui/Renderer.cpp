@@ -37,6 +37,7 @@ namespace ImGui::Renderer
 	}
 
 	static std::atomic<bool>       s_renderedThisFrame{ false };
+	static std::atomic<bool>       s_pendingFocusReset{ false };
 	static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
 
 	void ConnectVRHelper()
@@ -48,13 +49,12 @@ namespace ImGui::Renderer
 			logger::info("ImGuiVRHelper not present; menu stays on the flat draw");
 		}
 
-		// Loads FUCK's own fonts/icons/style into RenderHud's private context,
-		// same as CreateD3DAndSwapChain does for the main one, so passthrough
-		// windows look the same on either panel.
+		// Loads FUCK's fonts and style directly into RenderHud's private context so passthrough
+		// windows never borrow main-context ImFont pointers across atlases.
 		g_vrHelperHud.SetHudStyleCallback([]() {
 			MANAGER(IconFont)->LoadIcons();
-			MANAGER(IconFont)->ReloadFonts();
-			Styles::GetSingleton()->LoadStyles();
+			MANAGER(IconFont)->ApplyFontsToCurrentContext();
+			Styles::GetSingleton()->ApplyStyleToCurrentContext();
 		});
 		if (g_vrHelperHud.Connect("FUCK-HUD", Version::NAME.data(), ImGuiVRHelperPluginAPI::kClientFlag_HUDMode)) {
 			logger::info("ImGuiVRHelper: connected as VR HUD client");
@@ -109,10 +109,18 @@ namespace ImGui::Renderer
 	
 	void Draw()
 	{
-		if (!initialized.load()) {
+		if (!initialized.load(std::memory_order_acquire)) {
 			return;
 		}
 		std::scoped_lock lock(frameLock);
+
+		const auto manager = FUCKMan::GetSingleton();
+		manager->ProcessPendingThemeRevert();
+
+		if (s_pendingFocusReset.exchange(false, std::memory_order_acq_rel)) {
+			GetIO().ClearInputKeys();
+			Input::Manager::GetSingleton()->ClearState();
+		}
 
 		Styles::GetSingleton()->OnStyleRefresh();
 		IconFont::Manager::GetSingleton()->ProcessPendingReload();
@@ -125,15 +133,14 @@ namespace ImGui::Renderer
 			::ModelRender::OnFrame(device, context);
 		}
 
-		const auto manager = FUCKMan::GetSingleton();
-
 		// Reconcile menu-open state with the helper (its open/cycle combos can
 		// open or close us) and pump the wand into ImGui before NewFrame consumes
 		// the input. Update() also pumps the VR keyboard as of client SDK 1.6+.
 		// Only the main menu / non-passthrough windows go through this
-		// exclusive-focus client now — kPassInputToGame windows always render
+		// exclusive-focus client now. kPassInputToGame windows always render
 		// on the independent HUD-mode pass below instead, VR or not.
-		if (g_vrHelper.IsConnected()) {
+		const bool vrConnected = g_vrHelper.IsConnected();
+		if (vrConnected) {
 			bool menuOpen = manager->ShouldRenderExclusive();
 			g_vrHelper.Update(menuOpen);
 			if (menuOpen != manager->ShouldRenderExclusive()) {
@@ -143,14 +150,11 @@ namespace ImGui::Renderer
 
 		ImGui_ImplDX11_NewFrame();
 		SKSE::ImGui_ImplSkyrim_NewFrame();
-		// When presenting to the helper's VR panel, the canvas must equal the
-		// panel's exact pixel size (see ApplyPanelDisplaySize's doc comment for
-		// why 1:1, not just aspect-matched). Re-query each frame; the panel can
-		// be resized.
-		if (g_vrHelper.IsConnected()) {
+		if (vrConnected) {
 			g_vrHelper.ApplyPanelDisplaySize();
 		}
 		NewFrame();
+		FUCK::Host::ResetPerFrameState();
 		{
 			// disable windowing
 			GImGui->NavWindowingTarget = nullptr;
@@ -178,19 +182,27 @@ namespace ImGui::Renderer
 			// Sync text input state with the game
 			UpdateTextInputState();
 
-			// Flat screen has no panel split — draw everything together
+			// Flat screen has no panel split: draw everything together
 			// (kPassInputToGame windows included), same as always.
-			if (!g_vrHelper.IsConnected() ? manager->ShouldRender() : manager->ShouldRenderExclusive()) {
+			const bool shouldRender = !vrConnected ? manager->ShouldRender() : manager->ShouldRenderExclusive();
+			if (shouldRender) {
 				manager->Draw(false);
+			} else {
+				manager->SyncClosedWindows();
 			}
 		}
 		EndFrame();
 		Render();
-		manager->DrawClosingWindows(GetDrawData());
-		// One output call: helper connected (VR) → render only to its flat panel
-		// (the helper composites it in-scene); helper absent → the normal draw.
-		// Never both, so we don't paint a second, sheared copy onto VR's curved HUD.
-		g_vrHelper.RenderFrame();
+		manager->PublishImGuiCaptureState();
+
+		auto* drawData = GetDrawData();
+		manager->DrawClosingWindows(drawData);
+		// Skip the DX11 render pass when flat screen has zero draw lists to avoid idle VB/IB maps and state backup
+		if (vrConnected) {
+			g_vrHelper.RenderFrame();
+		} else if (drawData && drawData->Valid && drawData->CmdListsCount > 0) {
+			ImGui_ImplDX11_RenderDrawData(drawData);
+		}
 
 		DrawHud();
 		FUCK::Host::ReleaseLetGoImages();
@@ -229,39 +241,16 @@ namespace ImGui::Renderer
 	{
 		static LRESULT thunk(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 		{
-			// Handle focus loss
-			if (uMsg == WM_KILLFOCUS) {
-				// Clear ImGui's internal key buffer
-				auto& io = GetIO();
-				io.ClearInputKeys();
-
-				// Clear our Input Manager's stuck keys
-				if (initialized.load()) {
-					Input::Manager::GetSingleton()->ClearState();
-				}
+			// Defer focus-loss reset to the render thread so WndProc never blocks on frameLock
+			// or touches ImGui::GetIO() before initialisation.
+			if (uMsg == WM_KILLFOCUS && initialized.load(std::memory_order_acquire)) {
+				s_pendingFocusReset.store(true, std::memory_order_release);
 			}
 
-			// Defensively call the original/next WndProc in the chain
 			if (func) {
-				MEMORY_BASIC_INFORMATION mbi;
-				// Query the memory region of the function pointer
-				if (VirtualQuery(reinterpret_cast<LPCVOID>(func), &mbi, sizeof(mbi))) {
-					// Check if the memory is committed and holds executable code
-					if (mbi.State == MEM_COMMIT &&
-						(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
-						// Safe to call. Use CallWindowProc for proper subclass chaining.
-						return CallWindowProc(func, hWnd, uMsg, wParam, lParam);
-					}
-				}
-
-				static bool s_LoggedCorruption = false;
-				if (!s_LoggedCorruption) {
-					logger::critical("WndProc chain corruption detected! Falling back to DefWindowProc.");
-					s_LoggedCorruption = true;
-				}
+				return CallWindowProc(func, hWnd, uMsg, wParam, lParam);
 			}
 
-			// If func is null or points to dead memory, fallback to OS default
 			return DefWindowProc(hWnd, uMsg, wParam, lParam);
 		}
 		static inline WNDPROC func;
@@ -323,34 +312,40 @@ namespace ImGui::Renderer
 			if (!ui) {
 				return;
 			}
-			const auto hud    = REL::Relocation<std::uintptr_t>{ RE::HUDMenu::VTABLE[0] }.address();
-			const auto cursor = REL::Relocation<std::uintptr_t>{ RE::CursorMenu::VTABLE[0] }.address();
+			static const auto hud    = REL::Relocation<std::uintptr_t>{ RE::HUDMenu::VTABLE[0] }.address();
+			static const auto cursor = REL::Relocation<std::uintptr_t>{ RE::CursorMenu::VTABLE[0] }.address();
 			for (auto& menu : ui->menuStack) {
 				if (!menu) {
 					continue;
 				}
 				const auto vtable  = *reinterpret_cast<std::uintptr_t**>(menu.get());
 				const auto address = reinterpret_cast<std::uintptr_t>(vtable);
-				const auto count = s_hookedCount.load(std::memory_order_relaxed);
+				const auto count   = s_hookedCount.load(std::memory_order_relaxed);
 				if (address == hud || address == cursor || vtable[6] == reinterpret_cast<std::uintptr_t>(&Thunk) ||
 					std::any_of(s_hooked.begin(), s_hooked.begin() + count, [&](const Hooked& a_hooked) { return a_hooked.vtable == vtable; })) {
 					continue;
 				}
 				if (count >= s_hooked.size()) {
+					static bool s_loggedFull = false;
+					if (!s_loggedFull) {
+						logger::warn("MenuHooks table full ({}); skipping further PostDisplay hooks.", s_hooked.size());
+						s_loggedFull = true;
+					}
 					return;
+				}
+				DWORD oldProtect = 0;
+				if (!VirtualProtect(&vtable[6], sizeof(std::uintptr_t), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+					continue;
 				}
 				s_hooked[count] = { vtable, vtable[6] };
 				s_hookedCount.store(count + 1, std::memory_order_release);
-
-				DWORD oldProtect;
-				VirtualProtect(&vtable[6], sizeof(std::uintptr_t), PAGE_EXECUTE_READWRITE, &oldProtect);
 				vtable[6] = reinterpret_cast<std::uintptr_t>(&Thunk);
 				VirtualProtect(&vtable[6], sizeof(std::uintptr_t), oldProtect, &oldProtect);
 			}
 		}
 	}
 
-	using  Present_t                 = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+	using Present_t                  = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
 	static Present_t OriginalPresent = nullptr;
 
 	HRESULT WINAPI Present_Hook(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags)
@@ -360,8 +355,12 @@ namespace ImGui::Renderer
 		// Fallback rendering pass for frames no menu drew. (e.g. when 'tm' used to hide menus)
 		if (!s_renderedThisFrame.exchange(false)) {
 			const auto renderer = RE::BSGraphics::Renderer::GetSingleton();
-			auto       device   = reinterpret_cast<ID3D11Device*>(renderer->GetRuntimeData().forwarder);
-			auto       context  = reinterpret_cast<ID3D11DeviceContext*>(renderer->GetRuntimeData().context);
+			auto       device   = renderer ? reinterpret_cast<ID3D11Device*>(renderer->GetRuntimeData().forwarder) : nullptr;
+			auto       context  = renderer ? reinterpret_cast<ID3D11DeviceContext*>(renderer->GetRuntimeData().context) : nullptr;
+			if (!device || !context) {
+				MenuHooks::s_drawAfter = std::exchange(MenuHooks::s_lastCaller, nullptr);
+				return OriginalPresent(pSwapChain, SyncInterval, Flags);
+			}
 
 			// Cache render target view.
 			if (!g_mainRenderTargetView) {
@@ -441,6 +440,10 @@ namespace ImGui::Renderer
 
 				const auto device  = reinterpret_cast<ID3D11Device*>(renderer->GetRuntimeData().forwarder);
 				const auto context = reinterpret_cast<ID3D11DeviceContext*>(renderer->GetRuntimeData().context);
+				if (!device || !context) {
+					logger::error("Failed to retrieve D3D11 device or context.");
+					return;
+				}
 
 				logger::info("Initializing ImGui..."sv);
 
@@ -452,10 +455,12 @@ namespace ImGui::Renderer
 
 				if (!SKSE::ImGui_ImplSkyrim_Init(desc.OutputWindow)) {
 					logger::error("ImGui initialization failed (Skyrim platform).");
+					DestroyContext();
 					return;
 				}
 				if (!ImGui_ImplDX11_Init(device, context)) {
 					logger::error("ImGui initialization failed (DX11)."sv);
+					DestroyContext();
 					return;
 				}
 
@@ -469,19 +474,25 @@ namespace ImGui::Renderer
 				OriginalPresent       = reinterpret_cast<Present_t>(vtable[8]);
 				OriginalResizeBuffers = reinterpret_cast<ResizeBuffers_t>(vtable[13]);
 
-				DWORD oldProtect;
+				DWORD oldProtect = 0;
 
-				VirtualProtect(&vtable[8], sizeof(std::uintptr_t), PAGE_EXECUTE_READWRITE, &oldProtect);
-				vtable[8] = reinterpret_cast<std::uintptr_t>(Present_Hook);
-				VirtualProtect(&vtable[8], sizeof(std::uintptr_t), oldProtect, &oldProtect);
+				if (VirtualProtect(&vtable[8], sizeof(std::uintptr_t), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+					vtable[8] = reinterpret_cast<std::uintptr_t>(Present_Hook);
+					VirtualProtect(&vtable[8], sizeof(std::uintptr_t), oldProtect, &oldProtect);
+				} else {
+					logger::error("VirtualProtect failed for SwapChain Present vtable slot.");
+				}
 
-				VirtualProtect(&vtable[13], sizeof(std::uintptr_t), PAGE_EXECUTE_READWRITE, &oldProtect);
-				vtable[13] = reinterpret_cast<std::uintptr_t>(ResizeBuffers_Hook);
-				VirtualProtect(&vtable[13], sizeof(std::uintptr_t), oldProtect, &oldProtect);
+				if (VirtualProtect(&vtable[13], sizeof(std::uintptr_t), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+					vtable[13] = reinterpret_cast<std::uintptr_t>(ResizeBuffers_Hook);
+					VirtualProtect(&vtable[13], sizeof(std::uintptr_t), oldProtect, &oldProtect);
+				} else {
+					logger::error("VirtualProtect failed for SwapChain ResizeBuffers vtable slot.");
+				}
 
 				logger::info("ImGui initialized.");
 
-				initialized.store(true);
+				initialized.store(true, std::memory_order_release);
 
 				WndProc::func = reinterpret_cast<WNDPROC>(
 					SetWindowLongPtrA(

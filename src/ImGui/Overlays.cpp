@@ -50,8 +50,11 @@ namespace ImGui
 	// --------------------------------------------------
 	void Overlays::DrawGrid(ImDrawList* dl, const ImVec2& size, ImU32 col, float thick, float rows, float cols, float rotationDeg)
 	{
-		float r = (rows > 0.0f) ? rows : 3.0f;
-		float c = (cols > 0.0f) ? cols : 3.0f;
+		if (!dl || size.x <= 0.0f || size.y <= 0.0f)
+			return;
+
+		float r = std::clamp((rows > 0.0f && std::isfinite(rows)) ? rows : 3.0f, 1.0f, 256.0f);
+		float c = std::clamp((cols > 0.0f && std::isfinite(cols)) ? cols : 3.0f, 1.0f, 256.0f);
 
 		float stepX = size.x / c;
 		float stepY = size.y / r;
@@ -118,13 +121,16 @@ namespace ImGui
 	// --------------------------------------------------
 	void Overlays::DrawGoldenSpiral(ImDrawList* dl, const ImVec2& size, ImU32 col, float thick, float anchor, float turns, float rot, float scale, bool showSquares)
 	{
+		if (!dl || size.x <= 0.0f || size.y <= 0.0f)
+			return;
+
 		const float phi = 1.61803398875f;
 		const float b   = logf(phi) / (IM_PI * 0.5f);
 
-		int   orientation = static_cast<int>(anchor) % 5;
-		float nTurns      = (turns > 0.1f) ? turns : 6.0f;
-		float userRot     = rot * (IM_PI / 180.0f);
-		float userScale   = (scale > 0.01f) ? scale : 1.0f;
+		int   orientation = ((static_cast<int>(anchor) % 5) + 5) % 5;
+		float nTurns      = std::clamp((turns > 0.1f && std::isfinite(turns)) ? turns : 6.0f, 0.1f, 32.0f);
+		float userRot     = (std::isfinite(rot) ? rot : 0.0f) * (IM_PI / 180.0f);
+		float userScale   = (scale > 0.01f && std::isfinite(scale)) ? scale : 1.0f;
 
 		float invPhi  = 1.0f / phi;
 		float invPhi2 = 1.0f - invPhi;
@@ -156,27 +162,33 @@ namespace ImGui
 			break;
 		}
 
-		float d1           = powf(0 - origin.x, 2) + powf(0 - origin.y, 2);
-		float d2           = powf(size.x - origin.x, 2) + powf(0 - origin.y, 2);
-		float d3           = powf(0 - origin.x, 2) + powf(size.y - origin.y, 2);
-		float d4           = powf(size.x - origin.x, 2) + powf(size.y - origin.y, 2);
-		float targetRadius = sqrtf(std::max({ d1, d2, d3, d4 }));
+		auto distSq = [&](float x, float y) {
+			const float dx = x - origin.x;
+			const float dy = y - origin.y;
+			return dx * dx + dy * dy;
+		};
+		float targetRadius = sqrtf(std::max({ distSq(0.0f, 0.0f), distSq(size.x, 0.0f), distSq(0.0f, size.y), distSq(size.x, size.y) }));
 
 		float maxTheta = nTurns * IM_PI * 2.0f;
 		float a        = (targetRadius * userScale) / expf(b * maxTheta);
 
 		dl->PathClear();
 
-		int   segments = static_cast<int>(nTurns * 64);
-		float step     = maxTheta / segments;
+		int         segments = std::max(1, static_cast<int>(nTurns * 64));
+		float       step     = maxTheta / segments;
+		const float growth   = expf(b * step);
+		const float cosStep  = cosf(step);
+		const float sinStep  = sinf(step);
+		float       startAng = baseRot + userRot;
+		float       vx       = a * cosf(startAng);
+		float       vy       = a * sinf(startAng);
 
 		for (int i = 0; i <= segments; ++i) {
-			float theta = i * step;
-			float r     = a * expf(b * theta);
-			float ang   = theta + baseRot + userRot;
-
-			dl->PathLineTo({ origin.x + r * cosf(ang),
-				origin.y + r * sinf(ang) });
+			dl->PathLineTo({ origin.x + vx, origin.y + vy });
+			const float nx = (vx * cosStep - vy * sinStep) * growth;
+			const float ny = (vx * sinStep + vy * cosStep) * growth;
+			vx             = nx;
+			vy             = ny;
 		}
 		dl->PathStroke(col, false, thick);
 

@@ -61,28 +61,64 @@ namespace ImGui
 		{
 			auto add = [&](auto* v) {
 				using T = std::remove_pointer_t<decltype(v)>;
-				*v += static_cast<T>(delta);
+				double next = static_cast<double>(*v) + static_cast<double>(delta);
+				if constexpr (std::is_integral_v<T>) {
+					next = std::clamp(
+						std::round(next),
+						static_cast<double>(std::numeric_limits<T>::lowest()),
+						static_cast<double>(std::numeric_limits<T>::max()));
+				}
+				T out = static_cast<T>(next);
 				if (min && max) {
 					T lo = *static_cast<const T*>(min);
 					T hi = *static_cast<const T*>(max);
 					if (lo < hi)
-						*v = ImClamp(*v, lo, hi);
+						out = ImClamp(out, lo, hi);
 				}
+				*v = out;
 				return true;
 			};
 
 			switch (type) {
-			case ImGuiDataType_Float:
-				return add(static_cast<float*>(data));
-			case ImGuiDataType_Double:
-				return add(static_cast<double*>(data));
+			case ImGuiDataType_S8:
+				return add(static_cast<int8_t*>(data));
+			case ImGuiDataType_U8:
+				return add(static_cast<uint8_t*>(data));
+			case ImGuiDataType_S16:
+				return add(static_cast<int16_t*>(data));
+			case ImGuiDataType_U16:
+				return add(static_cast<uint16_t*>(data));
 			case ImGuiDataType_S32:
 				return add(static_cast<int32_t*>(data));
 			case ImGuiDataType_U32:
 				return add(static_cast<uint32_t*>(data));
+			case ImGuiDataType_S64:
+				return add(static_cast<int64_t*>(data));
+			case ImGuiDataType_U64:
+				return add(static_cast<uint64_t*>(data));
+			case ImGuiDataType_Float:
+				return add(static_cast<float*>(data));
+			case ImGuiDataType_Double:
+				return add(static_cast<double*>(data));
 			default:
 				return false;
 			}
+		}
+
+		// Marks a non-drag discrete edit (hover WASD nudge or arrow click) so IsItemDeactivatedAfterEdit()
+		// fires reliably on the same frame without leaking ActiveIdHasBeenEditedBefore onto ActiveId == 0.
+		void MarkInstantEdit(ImGuiID id)
+		{
+			ImGuiContext& g = *GImGui;
+			if (g.ActiveId == id) {
+				MarkItemEdited(id);
+				return;
+			}
+			g.LastItemData.StatusFlags |= ImGuiItemStatusFlags_Edited | ImGuiItemStatusFlags_HasDeactivated | ImGuiItemStatusFlags_Deactivated;
+			g.DeactivatedItemData.ID                  = id;
+			g.DeactivatedItemData.ElapseFrame         = g.FrameCount;
+			g.DeactivatedItemData.HasBeenEditedBefore = true;
+			g.DeactivatedItemData.IsAlive             = true;
 		}
 
 		// Helper function for adjusting hovered sliders with WASD
@@ -147,10 +183,14 @@ namespace ImGui
 			hoveredArrow       = mouseX < bb.Min.x + arrowZone ? -1 : mouseX > bb.Max.x - arrowZone ? 1 : 0;
 		}
 
-		bool changed = false;
+		bool changed      = false;
+		bool instantEdit  = false;
 		if (hoveredArrow != 0 && !temp_input_is_active && IsMouseClicked(0, ImGuiInputFlags_Repeat, id)) {
 			SetFocusID(id, window);
-			changed = AddClamped(type, data, min, max, static_cast<float>(hoveredArrow) * (speed > 0.0f ? speed : 1.0f));
+			if (AddClamped(type, data, min, max, static_cast<float>(hoveredArrow) * (speed > 0.0f ? speed : 1.0f))) {
+				changed     = true;
+				instantEdit = true;
+			}
 		}
 
 		if (!temp_input_is_active) {
@@ -177,8 +217,8 @@ namespace ImGui
 
 		if (h && !temp_input_is_active && MANAGER(Input)->IsInputKBM()) {
 			if (ApplyWASDNudge(id, type, data, min, max, speed)) {
-				changed = true;
-				MarkItemEdited(id);
+				changed     = true;
+				instantEdit = true;
 			}
 		}
 
@@ -197,14 +237,18 @@ namespace ImGui
 			DrawArrowIcon(window->DrawList, { std::floor(bb.Max.x - inset - arrowSize.x), y }, arrowSize, hoveredArrow != -1 ? IM_COL32_WHITE : dim, IconDirection::kRight);
 		}
 
+		bool dragChanged = false;
 		{
 			ScopedGamepadTweakMask tweakMask;
 			if (DragBehavior(id, type, data, speed, min, max, fmt, flags)) {
-				changed = true;
+				changed     = true;
+				dragChanged = true;
 			}
 		}
-		if (changed)
+		if (dragChanged)
 			MarkItemEdited(id);
+		else if (instantEdit)
+			MarkInstantEdit(id);
 
 		char        buf[64] = "";
 		const char* buf_end = buf + DataTypeFormatString(buf, 64, type, data, fmt);
@@ -252,40 +296,50 @@ namespace ImGui
 			return TempInputScalar(bb, id, label, type, data, fmt, min, max);
 		}
 
-		bool changed = false;
+		bool changed     = false;
+		bool instantEdit = false;
 		if (h && !temp_input_is_active && MANAGER(Input)->IsInputKBM()) {
 			float inferredSpeed = 1.0f;
 			if (type == ImGuiDataType_Float && min && max) {
 				inferredSpeed = (*(const float*)max - *(const float*)min) * 0.01f;
+			} else if (type == ImGuiDataType_Double && min && max) {
+				inferredSpeed = static_cast<float>((*(const double*)max - *(const double*)min) * 0.01);
 			} else if (type == ImGuiDataType_S32 && min && max) {
 				inferredSpeed = std::max(1.0f, (*(const int*)max - *(const int*)min) * 0.01f);
+			} else if (type == ImGuiDataType_U32 && min && max) {
+				inferredSpeed = std::max(1.0f, static_cast<float>(*(const uint32_t*)max - *(const uint32_t*)min) * 0.01f);
 			}
 
 			if (ApplyWASDNudge(id, type, data, min, max, inferredSpeed)) {
-				changed = true;
-				MarkItemEdited(id);
+				changed     = true;
+				instantEdit = true;
 			}
 		}
 
 		ImRect grab;
+		bool   sliderChanged = false;
 		{
 			ScopedGamepadTweakMask tweakMask;
 			if (SliderBehavior(bb, id, type, data, min, max, fmt, flags, &grab)) {
-				changed = true;
+				changed       = true;
+				sliderChanged = true;
 			}
 		}
-		if (changed)
+		if (sliderChanged)
 			MarkItemEdited(id);
+		else if (instantEdit)
+			MarkInstantEdit(id);
 
 		bool active = (g.ActiveId == id);
 
 		// Calculate exact integer center for the row to guarantee pixel alignment
-		float centerY = std::floor(bb.Min.y + (bb.GetHeight() * 0.5f));
+		const float bbH     = bb.GetHeight();
+		float       centerY = std::floor(bb.Min.y + (bbH * 0.5f));
 
 		ImRect track = bb;
 
 		// Force track height to an even number so it splits around centerY
-		float trackH = std::floor(bb.GetHeight() * 0.50f);
+		float trackH = std::floor(bbH * 0.50f);
 		if (static_cast<int>(trackH) % 2 != 0)
 			trackH -= 1.0f;
 
@@ -293,7 +347,7 @@ namespace ImGui
 		track.Max.y = track.Min.y + trackH;
 
 		// Rounded like a full frame, scaled to the rail's height, so its corners match the other widgets' in either style
-		const float trackRounding = GetFrameRounding() * (trackH / bb.GetHeight());
+		const float trackRounding = bbH > 0.0f ? GetFrameRounding() * (trackH / bbH) : 0.0f;
 		AddThemedRectFilled(window->DrawList, track, GetColorU32(active ? ImGuiCol_FrameBgActive : h ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg), trackRounding);
 		DrawWidgetBorder(window->DrawList, track, IsWidgetFocused(id) || active || h, trackRounding);
 
@@ -365,40 +419,50 @@ namespace ImGui
 			return TempInputScalar(bb, id, label, type, data, fmt, min, max);
 		}
 
-		bool changed = false;
+		bool changed     = false;
+		bool instantEdit = false;
 		if (h && !temp_input_is_active && MANAGER(Input)->IsInputKBM()) {
 			float inferredSpeed = 1.0f;
 			if (type == ImGuiDataType_Float && min && max) {
 				inferredSpeed = (*(const float*)max - *(const float*)min) * 0.01f;
+			} else if (type == ImGuiDataType_Double && min && max) {
+				inferredSpeed = static_cast<float>((*(const double*)max - *(const double*)min) * 0.01);
 			} else if (type == ImGuiDataType_S32 && min && max) {
 				inferredSpeed = std::max(1.0f, (*(const int*)max - *(const int*)min) * 0.01f);
+			} else if (type == ImGuiDataType_U32 && min && max) {
+				inferredSpeed = std::max(1.0f, static_cast<float>(*(const uint32_t*)max - *(const uint32_t*)min) * 0.01f);
 			}
 
 			if (ApplyWASDNudge(id, type, data, min, max, inferredSpeed)) {
-				changed = true;
-				MarkItemEdited(id);
+				changed     = true;
+				instantEdit = true;
 			}
 		}
 
 		ImRect grab;
+		bool   sliderChanged = false;
 		{
 			ScopedGamepadTweakMask tweakMask;
 			if (SliderBehavior(bb, id, type, data, min, max, fmt, flags | ImGuiSliderFlags_Vertical, &grab)) {
-				changed = true;
+				changed       = true;
+				sliderChanged = true;
 			}
 		}
-		if (changed)
+		if (sliderChanged)
 			MarkItemEdited(id);
+		else if (instantEdit)
+			MarkInstantEdit(id);
 
 		bool active = (g.ActiveId == id);
 
 		// Calculate exact integer center for the column to guarantee pixel alignment
-		float centerX = std::floor(bb.Min.x + (bb.GetWidth() * 0.5f));
+		const float bbW     = bb.GetWidth();
+		float       centerX = std::floor(bb.Min.x + (bbW * 0.5f));
 
 		ImRect track = bb;
 
 		// Force track width to an even number so it splits around centerX
-		float trackW = std::floor(bb.GetWidth() * 0.50f);
+		float trackW = std::floor(bbW * 0.50f);
 		if (static_cast<int>(trackW) % 2 != 0)
 			trackW -= 1.0f;
 
@@ -406,7 +470,7 @@ namespace ImGui
 		track.Max.x = track.Min.x + trackW;
 
 		// Rounded like a full frame, scaled to the rail's width, so its corners match the other widgets' in either style
-		const float trackRounding = GetFrameRounding() * (trackW / bb.GetWidth());
+		const float trackRounding = bbW > 0.0f ? GetFrameRounding() * (trackW / bbW) : 0.0f;
 		AddThemedRectFilled(window->DrawList, track, GetColorU32(active ? ImGuiCol_FrameBgActive : h ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg), trackRounding);
 		DrawWidgetBorder(window->DrawList, track, IsWidgetFocused(id) || active || h, trackRounding);
 
@@ -490,7 +554,7 @@ namespace ImGui
 		float fontSize  = (largeFont ? largeFont->LegacySize : GetStyle().FontSizeBase) * scale;
 
 		PushFont(largeFont, fontSize);
-		RenderTextClipped(widgetBounds.Min + ImVec2(arrowSize.x, 0), widgetBounds.Max - ImVec2(arrowSize.x, 0), centerText.data(), nullptr, nullptr, { 0.5f, 0.5f });
+		RenderTextClipped(widgetBounds.Min + ImVec2(arrowSize.x, 0), widgetBounds.Max - ImVec2(arrowSize.x, 0), centerText.data(), centerText.data() + centerText.size(), nullptr, { 0.5f, 0.5f });
 		PopFont();
 
 		if (arrowIcon) {
@@ -653,8 +717,8 @@ namespace ImGui
 		PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(GetStyle().FramePadding.x, 7.0f * GetDynamicWidgetScale()));
 		LeftLabel(label);
 		PopStyleVar();
-		auto [hovered, left, right] = CenteredTextWithArrows(label, text);
-		ImGuiContext& g = *GImGui;
+		auto [hovered, left, right] = CenteredTextWithArrows(label ? label : "", text ? text : "");
+		ImGuiContext& g             = *GImGui;
 		if (!(g.CurrentItemFlags & ImGuiItemFlags_Disabled) && !g.IO.WantTextInput) {
 			// A horizontal move from this stepper edits its value. Let ImGui take the other directions and Tab.
 			if (IsItemFocused() && g.NavWindow == GetCurrentWindow() && g.NavMoveSubmitted &&
@@ -668,8 +732,10 @@ namespace ImGui
 				right |= IsKeyPressed(ImGuiKey_D, false) || IsKeyPressed(ImGuiKey_GamepadDpadRight, false);
 			}
 		}
-		*outLeft  = left;
-		*outRight = right;
+		if (outLeft)
+			*outLeft = left;
+		if (outRight)
+			*outRight = right;
 		if (left || right)
 			PlayAudio(Audio::kPrevNext);
 	}

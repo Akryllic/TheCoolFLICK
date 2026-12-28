@@ -5,21 +5,22 @@ namespace ImGui
 {
 	namespace
 	{
+		constexpr ImGuiID kStuckClosedMask = 0x53544B59u;
+
 		struct Section
 		{
 			std::string label;
-			int         count    = -1;       // Drawn on the right of the header, unless negative
-			ImGuiID     stateId  = 0;        // Where CollapsingHeaderIcon keeps the open state
-			bool*       userOpen = nullptr;  // The caller's own open state, if they passed one
-			ImVec2      min;                 // Top left of the header
-			float       height = 0.0f;       // Height of the header
+			int         count   = -1;   // Drawn on the right of the header, unless negative
+			ImGuiID     stateId = 0;    // Where CollapsingHeaderIcon keeps the open state
+			ImVec2      min;            // Top left of the header
+			float       height = 0.0f;  // Height of the header
 
 			// The caller can pop these before EndStickyList draws the pinned copy.
-			ImFont*     font = nullptr;
-			float       fontSizeBase = 0.0f;
-			ImVec2      framePadding;
-			ImVec2      itemInnerSpacing;
-			float       frameRounding = 0.0f;
+			ImFont* font         = nullptr;
+			float   fontSizeBase = 0.0f;
+			ImVec2  framePadding;
+			ImVec2  itemInnerSpacing;
+			float   frameRounding = 0.0f;
 		};
 
 		struct StickyList
@@ -175,8 +176,8 @@ namespace ImGui
 
 			if (!stillOpen) {
 				storage->SetInt(sec.stateId, 0);
-				if (sec.userOpen)
-					*sec.userOpen = false;
+				// Flag the collapse in window storage so StickyHeader updates *open safely on the caller's stack next frame
+				storage->SetInt(sec.stateId ^ kStuckClosedMask, 1);
 
 				// Collapsing from here would leave the view where its rows were, so scroll back to its header
 				SetScrollY(window, window->Scroll.y - (a_list.viewTop - sec.min.y));
@@ -218,13 +219,27 @@ namespace ImGui
 		ImGuiStorage* storage = window->DC.StateStorage;
 		const ImGuiID id      = window->GetID(label);
 
+		// Apply deferred stuck-header collapse before reading caller's open bool
+		const ImGuiID stuckFlagId = id ^ kStuckClosedMask;
+		if (storage->GetInt(stuckFlagId, 0) != 0) {
+			storage->SetInt(stuckFlagId, 0);
+			storage->SetInt(id, 0);
+			if (open)
+				*open = false;
+		}
+
 		// Need the open state before drawing the header, to know whether to clip it.
 		// The caller's bool comes first, then SetNextItemOpen, then whatever was stored last frame
 		if (open) {
 			storage->SetInt(id, *open);
 			g.NextItemData.HasFlags &= ~ImGuiNextItemDataFlags_HasOpen;
 		} else if (g.NextItemData.HasFlags & ImGuiNextItemDataFlags_HasOpen) {
-			storage->SetInt(id, g.NextItemData.OpenVal);
+			const ImGuiCond cond  = g.NextItemData.OpenCond;
+			const bool      apply = (cond == 0 || cond == ImGuiCond_Always) ||
+			                        ((cond & ImGuiCond_Appearing) && window->Appearing) ||
+			                        (((cond & (ImGuiCond_Once | ImGuiCond_FirstUseEver)) != 0) && storage->GetInt(id, -1) == -1);
+			if (apply)
+				storage->SetInt(id, g.NextItemData.OpenVal);
 			g.NextItemData.HasFlags &= ~ImGuiNextItemDataFlags_HasOpen;
 		}
 
@@ -237,7 +252,6 @@ namespace ImGui
 		sec.label    = label;
 		sec.count    = count;
 		sec.stateId  = id;
-		sec.userOpen = open;
 		sec.min      = window->DC.CursorPos;
 		sec.height   = CalcHeaderHeight(label);
 		sec.font             = GetFont();
@@ -260,6 +274,8 @@ namespace ImGui
 		DrawCount(count);
 		if (open)
 			*open = result;
+		// Re-sync canStick after header clicks / FoldAll so a newly collapsed header doesn't draw stuck for 1 frame
+		list.canStick = result && !isLeaf && sec.min.y < list.viewTop;
 
 		// Rows get the style's indent, and IDs scoped to this section so the same text in two sections doesn't clash.
 		// Both end with the section

@@ -25,8 +25,12 @@ namespace GameFonts
 			if (!stream.good() || !stream.stream)
 				return {};
 
-			std::vector<std::uint8_t> data(stream.stream->totalSize);
-			stream.read(data.data(), static_cast<std::uint32_t>(data.size()));
+			const auto totalSize = stream.stream->totalSize;
+			if (totalSize == 0 || totalSize > 128u * 1024u * 1024u)
+				return {};
+			std::vector<std::uint8_t> data(totalSize);
+			if (!stream.read(data.data(), static_cast<std::uint32_t>(data.size())))
+				return {};
 			return data;
 		}
 
@@ -61,7 +65,7 @@ namespace GameFonts
 					config.libraries.push_back(match[1].str());
 				} else if (boost::regex_search(line, match, map)) {
 					for (std::size_t i = 0; i < FACE_NAMES.size(); ++i) {
-						if (match[1] == FACE_NAMES[i])
+						if (_stricmp(match[1].str().c_str(), FACE_NAMES[i]) == 0)
 							config.faces[i] = Mapping{ match[2].str(), _stricmp(match[3].str().c_str(), "Bold") == 0 };
 					}
 				}
@@ -83,7 +87,8 @@ namespace GameFonts
 				return {};
 
 			uLongf size = *reinterpret_cast<const std::uint32_t*>(file.data() + 4);
-			if (size <= 8)
+			// Cap uncompressed SWF buffer to 128 MB to guard against malformed headers
+			if (size <= 8 || size > 128u * 1024u * 1024u)
 				return {};
 			size -= 8;
 
@@ -118,8 +123,17 @@ namespace GameFonts
 
 			std::int32_t S(int a_count)
 			{
+				if (a_count <= 0)
+					return 0;
 				const std::uint32_t value = U(a_count);
-				return a_count && (value & (1u << (a_count - 1))) ? static_cast<std::int32_t>(value) - (1 << a_count) : static_cast<std::int32_t>(value);
+				if (a_count >= 32)
+					return static_cast<std::int32_t>(value);
+				const std::uint32_t signBit = 1u << (a_count - 1);
+				if (value & signBit) {
+					const std::uint32_t mask = ~((1u << a_count) - 1u);
+					return static_cast<std::int32_t>(value | mask);
+				}
+				return static_cast<std::int32_t>(value);
 			}
 
 		private:
@@ -289,8 +303,8 @@ namespace GameFonts
 				if (type == 0 || pos + length > size)
 					break;
 
-				if (type == 75) {
-					const auto nameLength = Read<std::uint8_t>(data, size, pos + 4);
+				if (type == 75 && length >= 5) {
+					const auto  nameLength = Read<std::uint8_t>(data, size, pos + 4);
 					std::string name(reinterpret_cast<const char*>(data + pos + 5), std::min<std::size_t>(nameLength, length - 5));
 					name.erase(std::find(name.begin(), name.end(), '\0'), name.end());
 					if (name == a_mapping.font) {
@@ -337,8 +351,9 @@ namespace GameFonts
 
 		std::vector<std::uint8_t> BuildTrueType(const SwfFont& a_font)
 		{
-			// TrueType wants an empty .notdef glyph first
-			const std::size_t count = a_font.glyphs.size() + 1;
+			// TrueType wants an empty .notdef glyph first and caps numGlyphs at 65535
+			const std::size_t glyphCount = std::min<std::size_t>(a_font.glyphs.size(), 65534);
+			const std::size_t count      = glyphCount + 1;
 
 			Writer               glyf;
 			std::vector<std::uint32_t> loca;
@@ -350,7 +365,7 @@ namespace GameFonts
 			std::vector<std::int32_t> bearings(count, 0);
 
 			loca.push_back(0);
-			for (std::size_t g = 0; g < a_font.glyphs.size(); ++g) {
+			for (std::size_t g = 0; g < glyphCount; ++g) {
 				const auto& contours = a_font.glyphs[g];
 				loca.push_back(static_cast<std::uint32_t>(glyf.bytes.size()));
 
@@ -475,15 +490,17 @@ namespace GameFonts
 			auto& hmtx = tables["hmtx"];
 			hmtx.U16(0);
 			hmtx.S16(0);
-			for (std::size_t g = 0; g < a_font.advances.size(); ++g) {
-				hmtx.U16(static_cast<std::uint32_t>(std::max(0, Unit(a_font.advances[g]))));
+			for (std::size_t g = 0; g < glyphCount; ++g) {
+				const std::int32_t adv = g < a_font.advances.size() ? std::max(0, Unit(a_font.advances[g])) : 0;
+				hmtx.U16(static_cast<std::uint32_t>(adv));
 				hmtx.S16(bearings[g + 1]);
 			}
 
 			// Runs of characters whose glyphs follow on from each other, as a font with every CJK character has tens of thousands of
 			// characters, more than a table can list one by one. A SWF lists its characters in order, so most runs are long
 			std::map<std::uint16_t, std::uint16_t> glyphOf;
-			for (std::size_t i = 0; i < a_font.codes.size(); ++i) {
+			const std::size_t                      maxMapped = std::min<std::size_t>(a_font.codes.size(), glyphCount);
+			for (std::size_t i = 0; i < maxMapped; ++i) {
 				if (a_font.codes[i] != 0xFFFF)
 					glyphOf.emplace(a_font.codes[i], static_cast<std::uint16_t>(i + 1));
 			}
@@ -690,7 +707,7 @@ namespace GameFonts
 				return fonts;
 			}
 
-			std::map<std::string, std::vector<std::uint8_t>> movies;
+			std::map<std::string, std::optional<std::vector<std::uint8_t>>> movies;
 			for (std::size_t i = 0; i < fonts.size(); ++i) {
 				const auto& mapping = config->faces[i];
 				if (!mapping) {
@@ -709,12 +726,14 @@ namespace GameFonts
 				}
 
 				for (const auto& library : config->libraries) {
-					auto& movie = movies[library];
-					if (movie.empty())
-						movie = ReadMovie(library);
-
 					try {
-						if (auto font = FindFont(movie, *mapping)) {
+						auto& cached = movies[library];
+						if (!cached)
+							cached = ReadMovie(library);
+						if (cached->empty())
+							continue;
+
+						if (auto font = FindFont(*cached, *mapping)) {
 							fonts[i] = { font->name, BuildTrueType(*font), BuildRanges(*font), MeasureWidth(*font) };
 							logger::info("Game fonts: {} is '{}'{} from {}, {} glyphs", FACE_NAMES[i], font->name, font->bold ? " (bold)" : "", library, font->glyphs.size());
 							break;

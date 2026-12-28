@@ -97,6 +97,8 @@ namespace ImGui
 			return user.frameBG_Widget;
 		case USER_STYLE::kFrameBG_WidgetActive:
 			return user.frameBG_WidgetActive;
+		case USER_STYLE::kSeparator:
+			return user.separator;
 		case USER_STYLE::kTabBorder:
 			return user.tabBorder;
 		case USER_STYLE::kTabBorderActive:
@@ -109,6 +111,12 @@ namespace ImGui
 			return user.widgetFlash;
 		case USER_STYLE::kIconDisabled:
 			return user.iconDisabled;
+		case USER_STYLE::kGridLines:
+			return user.gridLines;
+		case USER_STYLE::kWidgetBorder:
+			return user.widgetBorder;
+		case USER_STYLE::kWidgetBorderActive:
+			return user.widgetBorderActive;
 		case USER_STYLE::kToggleRailFilled:
 			return user.toggleRailFilled;
 		case USER_STYLE::kToggleKnob:
@@ -201,10 +209,31 @@ namespace ImGui
 		return allFonts;
 	}
 
+	namespace
+	{
+		std::optional<std::string> SanitizePresetFilename(const std::string& a_name, bool a_ensureIni)
+		{
+			if (a_name.empty() || a_name.find("..") != std::string::npos ||
+				a_name.find('/') != std::string::npos || a_name.find('\\') != std::string::npos ||
+				a_name.find(':') != std::string::npos) {
+				return std::nullopt;
+			}
+			std::string filename = fs::path(a_name).filename().string();
+			if (filename.empty() || filename == "." || filename == "..") {
+				return std::nullopt;
+			}
+			if (a_ensureIni && (filename.length() < 4 || _stricmp(filename.c_str() + filename.length() - 4, ".ini") != 0)) {
+				filename += ".ini";
+			}
+			return filename;
+		}
+	}
+
 	const std::vector<std::string>& Styles::GetPresets()
 	{
-		if (cachedPresets.empty()) {
+		if (!presetsScanned) {
 			cachedPresets      = Utils::GetDirectoryFiles(Settings::GetSingleton()->GetStylesPath(), ".ini", false, false);
+			presetsScanned     = true;
 			static bool logged = false;
 			if (!logged) {
 				logger::info("Found [{}] style presets.", cachedPresets.size());
@@ -221,6 +250,7 @@ namespace ImGui
 	void Styles::ResetToDefaults(bool a_saveToIni)
 	{
 		user = def;
+		ConvertVec4StylesToU32();
 		if (a_saveToIni) {
 			currentPresetName = "";
 			Settings::GetSingleton()->Save(FileType::kStyle, [](auto& sIni) {
@@ -258,42 +288,53 @@ namespace ImGui
 
 	void Styles::SavePreset(const std::string& a_name)
 	{
-		fs::path p(Settings::GetSingleton()->GetStylesPath());
-		if (!fs::exists(p))
-			fs::create_directories(p);
-		std::string filename = a_name;
-		if (filename.length() < 4 || filename.substr(filename.length() - 4) != ".ini")
-			filename += ".ini";
-		p /= filename;
+		const auto safeName = SanitizePresetFilename(a_name, true);
+		if (!safeName) {
+			logger::warn("Rejected invalid preset name '{}'", a_name);
+			return;
+		}
+
+		std::error_code ec;
+		fs::path        p(Settings::GetSingleton()->GetStylesPath());
+		if (!fs::exists(p, ec))
+			fs::create_directories(p, ec);
+		p /= *safeName;
 		CSimpleIniA ini;
 		ini.SetUnicode();
 		SaveStylesToIni(ini);
 
 		if (ini.SaveFile(p.string().c_str()) >= 0) {
-			currentPresetName = filename;
+			currentPresetName = *safeName;
 			Settings::GetSingleton()->Save(FileType::kStyle, [this](auto& sIni) {
 				sIni.SetValue("Style", "sLastPreset", currentPresetName.c_str());
 			});
 			cachedPresets.clear();
+			presetsScanned = false;
 		}
 	}
 
 	void Styles::LoadPreset(const std::string& a_name, bool a_saveToIni)
 	{
+		const auto safeName = SanitizePresetFilename(a_name, false);
+		if (!safeName) {
+			logger::warn("Rejected invalid preset name '{}'", a_name);
+			return;
+		}
+
 		fs::path p(Settings::GetSingleton()->GetStylesPath());
-		p /= a_name;
+		p /= *safeName;
 		CSimpleIniA ini;
 		ini.SetUnicode();
 		if (ini.LoadFile(p.string().c_str()) < 0)
 			return;
 
-		logger::info("Loaded style preset: {}", a_name);
+		logger::info("Loaded style preset: {}", *safeName);
 
 		user = def;
 		LoadStylesFromIni(ini);
 
-		if (currentPresetName != a_name) {
-			currentPresetName = a_name;
+		if (currentPresetName != *safeName) {
+			currentPresetName = *safeName;
 			if (a_saveToIni) {
 				Settings::GetSingleton()->Save(FileType::kStyle, [this](auto& sIni) {
 					sIni.SetValue("Style", "sLastPreset", currentPresetName.c_str());
@@ -306,18 +347,15 @@ namespace ImGui
 
 	void Styles::DeletePreset(const std::string& a_name)
 	{
-		if (a_name.empty())
+		const auto safeName = SanitizePresetFilename(a_name, true);
+		if (!safeName)
 			return;
 
-		fs::path    p(Settings::GetSingleton()->GetStylesPath());
-		std::string filename = a_name;
+		std::error_code ec;
+		fs::path        p(Settings::GetSingleton()->GetStylesPath());
+		p /= *safeName;
 
-		if (filename.length() < 4 || filename.substr(filename.length() - 4) != ".ini")
-			filename += ".ini";
-
-		p /= filename;
-
-		if (fs::exists(p)) {
+		if (fs::exists(p, ec) && !ec) {
 			std::wstring widePath = p.wstring();
 			widePath.push_back(L'\0');
 
@@ -329,9 +367,10 @@ namespace ImGui
 			SHFileOperationW(&fileOp);
 
 			cachedPresets.clear();
+			presetsScanned = false;
 		}
 
-		if (currentPresetName == filename || currentPresetName == a_name) {
+		if (currentPresetName == *safeName || currentPresetName == a_name) {
 			currentPresetName = "";
 			Settings::GetSingleton()->Save(FileType::kStyle, [](auto& sIni) {
 				sIni.SetValue("Style", "sLastPreset", "");
@@ -495,7 +534,15 @@ namespace ImGui
 
 	void Styles::OnStyleRefresh()
 	{
-		if (!refreshStyle) {
+		if (!refreshStyle.exchange(false, std::memory_order_acq_rel)) {
+			return;
+		}
+		ApplyStyleToCurrentContext();
+	}
+
+	void Styles::ApplyStyleToCurrentContext()
+	{
+		if (!ImGui::GetCurrentContext()) {
 			return;
 		}
 
@@ -504,7 +551,7 @@ namespace ImGui
 		ImGuiStyle& style  = GetStyle();
 		auto&       colors = style.Colors;
 
-		// Base scale is resolution only — userScale is applied per-content-region in FUCKMan
+		// Base scale is resolution only; userScale is applied per-content-region in FUCKMan
 		float scale = Renderer::GetResolutionScale();
 
 		style.WindowPadding     = ImVec2(user.windowPadding.x * scale, user.windowPadding.y * scale);
@@ -579,13 +626,11 @@ namespace ImGui
 		colors[ImGuiCol_ScrollbarGrabActive]  = user.scrollbarGrabActive;
 
 		colors[ImGuiCol_NavHighlight] = user.navHighlight;
-
-		refreshStyle = false;
 	}
 
 	void Styles::RefreshStyle()
 	{
-		refreshStyle = true;
+		refreshStyle.store(true, std::memory_order_release);
 	}
 
 	ImU32  GetUserStyleColorU32(USER_STYLE a_style) { return Styles::GetSingleton()->GetColorU32(a_style); }

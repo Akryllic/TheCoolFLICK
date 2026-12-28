@@ -117,7 +117,7 @@ namespace ImGui
 		float startY     = GetCursorPosY();
 
 		// Strip hidden ## IDs from the label before measuring text
-		std::string_view labelView(label);
+		std::string_view labelView(label ? label : "");
 		auto             hashPos = labelView.find("##");
 		if (hashPos != std::string_view::npos) {
 			labelView = labelView.substr(0, hashPos);
@@ -325,6 +325,9 @@ namespace ImGui
 
 	void HelpMarker(const char* desc)
 	{
+		if (!desc)
+			return;
+
 		ImGuiWindow* window = GetCurrentWindow();
 		if (window->SkipItems)
 			return;
@@ -332,7 +335,7 @@ namespace ImGui
 		const ImGuiID id = window->GetID(desc);
 
 		ImVec2 textSize = CalcTextSize("(?)", nullptr, true);
-		float  scale    = Renderer::GetResolutionScale() * FUCKMan::GetSingleton()->GetActiveScale();
+		float  scale    = GetDynamicWidgetScale();
 
 		float padY = 2.0f * scale;
 		float padX = 2.0f * scale;
@@ -397,7 +400,10 @@ namespace ImGui
 				PlaceTooltipBesideItem(bbVisual);
 
 			if (BeginTooltipThemed()) {
+				const float maxWrap = std::max(200.0f * scale, GetMainViewport()->WorkSize.x - 40.0f * scale);
+				PushTextWrapPos(GetCursorPosX() + maxWrap);
 				DrawFormattedText(desc);
+				PopTextWrapPos();
 				EndTooltip();
 			}
 
@@ -432,6 +438,9 @@ namespace ImGui
 
 	void SetTooltipEx(const char* fmt)
 	{
+		if (!fmt)
+			return;
+
 		bool isHoveredTooltip = IsItemHovered(ImGuiHoveredFlags_ForTooltip);
 		bool isFocused        = IsWidgetFocused();
 		bool isGamepadUser    = MANAGER(Input)->IsInputGamepad();
@@ -468,13 +477,13 @@ namespace ImGui
 				PlaceTooltipBesideItem(GImGui->LastItemData.Rect);
 
 			if (BeginTooltipThemed()) {
-				// Wrap the text at the picture's right edge so it stays aligned with the image.
+				// Wrap at the picture edge when a picture is shown, otherwise bound to the viewport width
+				// so short/medium tooltips stay single-line while long ones never clip off screen edges.
 				const float picture = DrawTooltipPicture();
-				if (picture > 0.0f)
-					PushTextWrapPos(GetCursorPosX() + picture);
+				const float wrapW   = picture > 0.0f ? picture : std::max(200.0f * scale, GetMainViewport()->WorkSize.x - 40.0f * scale);
+				PushTextWrapPos(GetCursorPosX() + wrapW);
 				DrawFormattedText(fmt);
-				if (picture > 0.0f)
-					PopTextWrapPos();
+				PopTextWrapPos();
 				EndTooltip();
 			}
 
@@ -637,7 +646,8 @@ namespace ImGui
 		if (align.y > 0.0f)
 			pos.y = ImMax(pos.y, pos.y + (max.y - pos.y - texture_size.y) * align.y);
 
-		GetCurrentWindow()->DrawList->AddImage(reinterpret_cast<ImTextureID>(texID), pos, pos + texture_size, ImVec2(0, 0), ImVec2(1, 1), color);
+		if (texID)
+			GetCurrentWindow()->DrawList->AddImage(reinterpret_cast<ImTextureID>(texID), pos, pos + texture_size, ImVec2(0, 0), ImVec2(1, 1), color);
 
 		return MANAGER(Input)->CanNavigateWithMouse() ? IsMouseHoveringRect(pos, pos + texture_size) && IsMouseClicked(0) && (GetItemFlags() & ImGuiItemFlags_Disabled) == 0 : false;
 	}
@@ -662,7 +672,7 @@ namespace ImGui
 
 	bool IsWidgetFocused(std::string_view label)
 	{
-		return IsWidgetFocused(GetCurrentWindow()->GetID(label.data()));
+		return IsWidgetFocused(GetCurrentWindow()->GetID(label.data(), label.data() + label.size()));
 	}
 
 	bool IsWidgetFocused(ImGuiID id)
@@ -717,6 +727,9 @@ namespace ImGui
 
 	void ClearNavState()
 	{
+		if (!GImGui)
+			return;
+
 		ImGuiContext& g = *GImGui;
 
 		// A move or init request still in flight would be applied next frame against the window cleared here, which crashes in

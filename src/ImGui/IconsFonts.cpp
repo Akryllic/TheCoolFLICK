@@ -118,10 +118,16 @@ namespace IconFont
 
 		std::optional<VMetrics> ReadVMetrics(const std::string& a_path)
 		{
-			std::ifstream file(a_path, std::ios::binary);
+			std::ifstream file(a_path, std::ios::binary | std::ios::ate);
 			if (!file)
 				return std::nullopt;
-			const std::vector<char> data{ std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>() };
+			const auto fileSize = file.tellg();
+			if (fileSize <= 0 || fileSize > 64 * 1024 * 1024)
+				return std::nullopt;
+			file.seekg(0, std::ios::beg);
+			std::vector<char> data(static_cast<std::size_t>(fileSize));
+			if (!file.read(data.data(), fileSize))
+				return std::nullopt;
 			return ReadVMetrics(data.data(), static_cast<int>(data.size()));
 		}
 
@@ -180,41 +186,74 @@ namespace IconFont
 
 	void Manager::SetFontName(const std::string& a_fontName)
 	{
-		if (_fontName != a_fontName && !a_fontName.empty()) {
-			_fontName = a_fontName;
-			ReloadFonts();
+		if (a_fontName.empty())
+			return;
+		bool changed = false;
+		{
+			std::lock_guard lock(_fontLock);
+			if (_fontName != a_fontName) {
+				_fontName = a_fontName;
+				changed   = true;
+			}
 		}
+		if (changed)
+			ReloadFonts();
+	}
+
+	std::string Manager::GetFontName() const
+	{
+		std::lock_guard lock(_fontLock);
+		return _fontName;
 	}
 
 	void Manager::SetGameFont(bool a_use)
 	{
-		if (_gameFont != a_use) {
-			_gameFont = a_use;
+		if (_gameFont.exchange(a_use, std::memory_order_acq_rel) != a_use) {
 			ReloadFonts();
 		}
 	}
 
 	void Manager::ReloadFonts()
 	{
-		_pendingReload = true;
+		_pendingReload.store(true, std::memory_order_release);
 	}
 
 	bool Manager::ProcessPendingReload()
 	{
-		if (!_pendingReload)
+		if (!_pendingReload.exchange(false, std::memory_order_acq_rel))
 			return false;
 
-		RebuildFontAtlas();
-		_pendingReload = false;
+		RebuildFontAtlas(true);
 		return true;
 	}
 
-	void Manager::RebuildFontAtlas()
+	void Manager::ApplyFontsToCurrentContext()
 	{
+		if (!ImGui::GetCurrentContext())
+			return;
+		RebuildFontAtlas(false);
+	}
+
+	const Manager::FontSet& Manager::CurrentFontSet() const
+	{
+		if (auto* ctx = ImGui::GetCurrentContext()) {
+			if (auto it = _contextFonts.find(ctx); it != _contextFonts.end())
+				return it->second;
+		}
+		return _primaryFonts;
+	}
+
+	void Manager::RebuildFontAtlas(bool a_isPrimaryContext)
+	{
+		auto* ctx = ImGui::GetCurrentContext();
+		if (!ctx)
+			return;
+
 		_loadedFonts = true;
 		auto& io     = ImGui::GetIO();
 		io.Fonts->Clear();
-		_capMiddles.clear();
+		if (a_isPrimaryContext)
+			_capMiddles.clear();
 
 		// Set before any font is added, so the flags apply from the first build. Hinting flags are set per-font in LoadFontIconSet()
 		// because atlas flags are OR'd into every font
@@ -235,39 +274,56 @@ namespace IconFont
 		}
 		builder.BuildRanges(&ranges);
 
-		_regularFont = LoadFontIconSet(_baseFontSize, _baseIconSize, ranges);
-		_largeFont   = LoadFontIconSet(_baseLargeFontSize, _baseLargeIconSize, ranges);
+		const std::string fontName   = GetFontName();
+		const bool        useGame    = _gameFont.load(std::memory_order_acquire);
+		const std::string customPath = fontName == "Default" ? std::string{} : ResolveFontPath(fontName);
+		const std::string faPath     = ResolveFontPath(FONT_ICON_FILE_NAME_FAS);
+		const VMetrics    faMetrics  = ReadVMetrics(faPath).value_or(VMetrics{ 0.875f, -0.125f });
+
+		FontSet fonts;
+		fonts.regular = LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, customPath, faPath, &faMetrics);
+		fonts.large   = LoadFontIconSet(_baseLargeFontSize, _baseLargeIconSize, ranges, customPath, faPath, &faMetrics);
 
 		// The game font's light and bold faces, loaded only when they're separate fonts rather than the regular one again
-		auto otherFace = [&](GameFonts::Face a_face) -> ImFont* {
-			const auto& face = GameFonts::Get(a_face);
-			if (!_gameFont || face.ttf.empty() || face.ttf == GameFonts::Get(GameFonts::Face::kMedium).ttf)
-				return nullptr;
-			return LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, a_face);
-		};
-		_lightFont = otherFace(GameFonts::Face::kLight);
-		_boldFont  = otherFace(GameFonts::Face::kBold);
+		const auto& medium = GameFonts::Get(GameFonts::Face::kMedium);
+		auto        otherFace = [&](GameFonts::Face a_face) -> ImFont* {
+            const auto& face = GameFonts::Get(a_face);
+            if (!useGame || face.ttf.empty() || face.ttf.data() == medium.ttf.data() || face.ttf == medium.ttf)
+                return nullptr;
+            return LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, customPath, faPath, &faMetrics, a_face);
+        };
+		fonts.light = otherFace(GameFonts::Face::kLight);
+		fonts.bold  = otherFace(GameFonts::Face::kBold);
 
 		// The regular font again with the game-icons.net set, where its font has been installed
-		_gameIconsFont = nullptr;
-		if (std::filesystem::exists(ResolveFontPath(FONT_ICON_FILE_NAME_GI)))
-			_gameIconsFont = LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, GameFonts::Face::kMedium, IconSet::kGameIcons);
+		std::error_code   ec;
+		const std::string giPath = ResolveFontPath(FONT_ICON_FILE_NAME_GI);
+		if (std::filesystem::exists(giPath, ec) && !ec) {
+			const VMetrics giMetrics = ReadVMetrics(giPath).value_or(VMetrics{ 0.875f, -0.125f });
+			fonts.gameIcons          = LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, customPath, giPath, &giMetrics, GameFonts::Face::kMedium, IconSet::kGameIcons);
+		}
 
-		// Compared with vanilla's Futura Condensed, the built-in typeface, whose a to z runs 8.946 em
-		constexpr float BUILT_IN_WIDTH_PER_EM = 8.946f;
-		const auto&     medium                = GameFonts::Get(GameFonts::Face::kMedium);
-		_textWidthScale                       = _gameFont && medium.widthPerEm > 0.0f ? std::clamp(medium.widthPerEm / BUILT_IN_WIDTH_PER_EM, 1.0f, 1.5f) : 1.0f;
+		if (a_isPrimaryContext) {
+			// Compared with vanilla's Futura Condensed, the built-in typeface, whose a to z runs 8.946 em
+			constexpr float BUILT_IN_WIDTH_PER_EM = 8.946f;
+			_textWidthScale                       = useGame && medium.widthPerEm > 0.0f ? std::clamp(medium.widthPerEm / BUILT_IN_WIDTH_PER_EM, 1.0f, 1.5f) : 1.0f;
+			_primaryFonts                         = fonts;
+		}
+		_contextFonts[ctx] = fonts;
 
-		io.FontDefault                 = _regularFont;
-		ImGui::GetStyle().FontSizeBase = _regularFont->LegacySize;
+		io.FontDefault                 = fonts.regular;
+		ImGui::GetStyle().FontSizeBase = fonts.regular->LegacySize;
 
-		io.Fonts->Build();
-
-		ImGui_ImplDX11_InvalidateDeviceObjects();
-		ImGui_ImplDX11_CreateDeviceObjects();
+		// ImGui 1.92 DX11 backend sets ImGuiBackendFlags_RendererHasTextures and updates font textures
+		// automatically on RenderDrawData without tearing down HLSL shaders and pipeline state objects.
+		if (!(io.BackendFlags & ImGuiBackendFlags_RendererHasTextures)) {
+			io.Fonts->Build();
+			ImGui_ImplDX11_InvalidateDeviceObjects();
+			ImGui_ImplDX11_CreateDeviceObjects();
+		}
 	}
 
-	ImFont* Manager::LoadFontIconSet(float a_fontSize, float a_iconSize, const ImVector<ImWchar>& a_ranges, GameFonts::Face a_face, IconSet a_icons) const
+	ImFont* Manager::LoadFontIconSet(float a_fontSize, float a_iconSize, const ImVector<ImWchar>& a_ranges, const std::string& a_resolvedFontPath, const std::string& a_iconPath, const void* a_iconMetrics, GameFonts::Face a_face, IconSet a_icons) const
 	{
 		const auto& io = ImGui::GetIO();
 
@@ -288,16 +344,16 @@ namespace IconFont
 		}
 
 		// The game's own font, or the chosen typeface without it
-		const auto* game = _gameFont ? &GameFonts::Get(a_face) : nullptr;
+		const bool  useGame = _gameFont.load(std::memory_order_acquire);
+		const auto* game    = useGame ? &GameFonts::Get(a_face) : nullptr;
 		if (game && !game->ttf.empty()) {
 			main_cfg.FontDataOwnedByAtlas = false;
 			font                          = io.Fonts->AddFontFromMemoryTTF(const_cast<std::uint8_t*>(game->ttf.data()), static_cast<int>(game->ttf.size()), a_fontSize, &main_cfg, game->ranges.data());
-		} else if (_fontName == "Default") {
+		} else if (a_resolvedFontPath.empty()) {
 			main_cfg.FontDataOwnedByAtlas = false;
 			font                          = io.Fonts->AddFontFromMemoryCompressedBase85TTF(GetDefaultFontData(), a_fontSize, &main_cfg, a_ranges.Data);
 		} else {
-			std::string fullPath = ResolveFontPath(_fontName);
-			font                 = io.Fonts->AddFontFromFileTTF(fullPath.c_str(), a_fontSize, &main_cfg, a_ranges.Data);
+			font = io.Fonts->AddFontFromFileTTF(a_resolvedFontPath.c_str(), a_fontSize, &main_cfg, a_ranges.Data);
 		}
 
 		if (!font)
@@ -313,15 +369,12 @@ namespace IconFont
 		icon_config.GlyphMinAdvanceX = a_iconSize;
 		icon_config.GlyphMaxAdvanceX = a_iconSize;
 
-		// Merged icons sit on the typeface's baseline, which leaves them higher or lower against the text depending on the typeface
-		// and the icon font. So each icon's middle is moved to the middle of the text's capitals, centring it on the text in any typeface
-		const std::string iconPath = ResolveFontPath(gameIcons ? FONT_ICON_FILE_NAME_GI : FONT_ICON_FILE_NAME_FAS);
-		const VMetrics    text     = font->Sources.Size > 0 ? ReadVMetrics(font->Sources[0]->FontData, font->Sources[0]->FontDataSize).value_or(VMetrics{}) : VMetrics{};
-		const VMetrics    icons    = ReadVMetrics(iconPath).value_or(VMetrics{ 0.875f, -0.125f });  // Font Awesome's, should the file not read
-		icon_config.GlyphOffset.y  = icons.SpanMiddle() * a_iconSize - text.CapMiddle() * a_fontSize;
-		_capMiddles[font]          = text.CapMiddle();
+		const VMetrics  text  = font->Sources.Size > 0 ? ReadVMetrics(font->Sources[0]->FontData, font->Sources[0]->FontDataSize).value_or(VMetrics{}) : VMetrics{};
+		const VMetrics& icons = *static_cast<const VMetrics*>(a_iconMetrics);
+		icon_config.GlyphOffset.y = icons.SpanMiddle() * a_iconSize - text.CapMiddle() * a_fontSize;
+		_capMiddles[font]         = text.CapMiddle();
 
-		io.Fonts->AddFontFromFileTTF(iconPath.c_str(), a_iconSize, &icon_config, iconRanges);
+		io.Fonts->AddFontFromFileTTF(a_iconPath.c_str(), a_iconSize, &icon_config, iconRanges);
 		return font;
 	}
 
@@ -333,6 +386,9 @@ namespace IconFont
 
 	void Manager::LoadIcons()
 	{
+		if (_iconsLoaded)
+			return;
+		_iconsLoaded = true;
 		_stepperRight.Load();
 		_checkbox.Load();
 		_checkboxFilled.Load();
@@ -481,18 +537,38 @@ namespace IconFont
 		_mouse.emplace(FUCK::Keys::kIcon_MouseMove, IconTexture(L"MouseMove"sv));
 		_mouse.emplace(FUCK::Keys::kIcon_Wheel, IconTexture(L"Wheel"sv));
 
-		// Batch load
+		// Batch load, deduplicating stick X/Y pairs that share the same PNG
 		std::for_each(_keyboard.begin(), _keyboard.end(), [](auto& Icon) { Icon.second.Load(); });
-		std::for_each(_gamePad.begin(), _gamePad.end(), [](auto& Icon) {
-			auto& [xbox, ps4] = Icon.second;
-			xbox.Load();
-			ps4.Load();
-		});
+		for (auto& [k, icons] : _gamePad) {
+			if (k == FUCK::Keys::kGP_LSY || k == FUCK::Keys::kGP_RSY)
+				continue;
+			icons.xbox.Load();
+			icons.ps4.Load();
+		}
+		if (auto lsx = _gamePad.find(FUCK::Keys::kGP_LSX), lsy = _gamePad.find(FUCK::Keys::kGP_LSY); lsx != _gamePad.end() && lsy != _gamePad.end())
+			lsy->second = lsx->second;
+		if (auto rsx = _gamePad.find(FUCK::Keys::kGP_RSX), rsy = _gamePad.find(FUCK::Keys::kGP_RSY); rsx != _gamePad.end() && rsy != _gamePad.end())
+			rsy->second = rsx->second;
 		std::for_each(_mouse.begin(), _mouse.end(), [](auto& Icon) { Icon.second.Load(); });
 	}
 
-	ImFont*            Manager::GetLargeFont() const { return _largeFont; }
-	ImFont*            Manager::GetRegularFont() const { return _regularFont; }
+	ImFont* Manager::GetLargeFont() const { return CurrentFontSet().large; }
+	ImFont* Manager::GetRegularFont() const { return CurrentFontSet().regular; }
+	ImFont* Manager::GetLightFont() const
+	{
+		const auto& f = CurrentFontSet();
+		return f.light ? f.light : f.regular;
+	}
+	ImFont* Manager::GetBoldFont() const
+	{
+		const auto& f = CurrentFontSet();
+		return f.bold ? f.bold : f.regular;
+	}
+	ImFont* Manager::GetGameIconsFont() const
+	{
+		const auto& f = CurrentFontSet();
+		return f.gameIcons ? f.gameIcons : f.regular;
+	}
 	const IconTexture* Manager::GetStepperRight() const { return &_stepperRight; }
 	const IconTexture* Manager::GetCheckbox() const { return &_checkbox; }
 	const IconTexture* Manager::GetCheckboxFilled() const { return &_checkboxFilled; }

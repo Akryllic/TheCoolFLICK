@@ -79,8 +79,13 @@ namespace ImGui
 		ImGuiID      id     = window->GetID(label);
 
 		if (GImGui->NextItemData.HasFlags & ImGuiNextItemDataFlags_HasOpen) {
-			window->DC.StateStorage->SetInt(id, GImGui->NextItemData.OpenVal);
-			GImGui->NextItemData.ClearFlags();
+			const ImGuiCond cond  = GImGui->NextItemData.OpenCond;
+			const bool      apply = (cond == 0 || cond == ImGuiCond_Always) ||
+			                        ((cond & ImGuiCond_Appearing) && window->Appearing) ||
+			                        (((cond & (ImGuiCond_Once | ImGuiCond_FirstUseEver)) != 0) && window->DC.StateStorage->GetInt(id, -1) == -1);
+			if (apply)
+				window->DC.StateStorage->SetInt(id, GImGui->NextItemData.OpenVal);
+			GImGui->NextItemData.HasFlags &= ~ImGuiNextItemDataFlags_HasOpen;
 		}
 
 		bool is_open = window->DC.StateStorage->GetInt(id, (flags & ImGuiTreeNodeFlags_DefaultOpen) != 0);
@@ -175,8 +180,13 @@ namespace ImGui
 		ImGuiID      id     = window->GetID(label);
 
 		if (GImGui->NextItemData.HasFlags & ImGuiNextItemDataFlags_HasOpen) {
-			window->DC.StateStorage->SetInt(id, GImGui->NextItemData.OpenVal);
-			GImGui->NextItemData.ClearFlags();
+			const ImGuiCond cond  = GImGui->NextItemData.OpenCond;
+			const bool      apply = (cond == 0 || cond == ImGuiCond_Always) ||
+			                        ((cond & ImGuiCond_Appearing) && window->Appearing) ||
+			                        (((cond & (ImGuiCond_Once | ImGuiCond_FirstUseEver)) != 0) && window->DC.StateStorage->GetInt(id, -1) == -1);
+			if (apply)
+				window->DC.StateStorage->SetInt(id, GImGui->NextItemData.OpenVal);
+			GImGui->NextItemData.HasFlags &= ~ImGuiNextItemDataFlags_HasOpen;
 		}
 
 		bool is_open     = window->DC.StateStorage->GetInt(id, (flags & ImGuiTreeNodeFlags_DefaultOpen) != 0);
@@ -186,7 +196,8 @@ namespace ImGui
 
 		float scale       = GetDynamicWidgetScale();
 		float padY        = 3.0f * scale;
-		float frameHeight = CalcTextSize(label).y + padY * 2.0f;
+		const float textHeight  = CalcTextSize(label, nullptr, true).y;
+		float       frameHeight = textHeight + padY * 2.0f;
 
 		ImVec2 pos = window->DC.CursorPos;
 		float  width = GetContentRegionAvail().x;
@@ -211,7 +222,7 @@ namespace ImGui
 		}
 
 		bool h, held;
-		if (ButtonBehavior(bb, id, &h, &held, flags)) {
+		if (ButtonBehavior(bb, id, &h, &held, ImGuiButtonFlags_None)) {
 			if (!is_leaf) {
 				is_open = !is_open;
 				window->DC.StateStorage->SetInt(id, is_open);
@@ -233,7 +244,7 @@ namespace ImGui
 		}
 
 		// Align text
-		float textY = bb.Min.y + (frameHeight - CalcTextSize(label).y) * 0.5f;
+		float textY = bb.Min.y + (frameHeight - textHeight) * 0.5f;
 
 		RenderText({ pos.x + textOff, textY }, label);
 

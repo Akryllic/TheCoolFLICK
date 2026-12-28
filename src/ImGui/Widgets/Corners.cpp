@@ -4,13 +4,22 @@ namespace ImGui::WidgetsDetail
 {
 	void PathInvertedCorner(ImDrawList* dl, ImVec2 center, float radius, float a_min, float a_max, int num_segments)
 	{
-		if (radius <= 0.0f) {
+		if (radius <= 0.0f || num_segments <= 0) {
 			dl->PathLineTo(center);
 			return;
 		}
-		for (int i = 0; i <= num_segments; i++) {
-			float a = a_min + ((float)i / (float)num_segments) * (a_max - a_min);
-			dl->PathLineTo(ImVec2(center.x + cosf(a) * radius, center.y + sinf(a) * radius));
+		// Use a recurrence rotation (2 trig calls total instead of 2*(num_segments+1))
+		const float step = (a_max - a_min) / static_cast<float>(num_segments);
+		const float cosS = cosf(step);
+		const float sinS = sinf(step);
+		float       dx   = cosf(a_min) * radius;
+		float       dy   = sinf(a_min) * radius;
+		for (int i = 0; i <= num_segments; ++i) {
+			dl->PathLineTo(ImVec2(center.x + dx, center.y + dy));
+			const float nx = dx * cosS - dy * sinS;
+			const float ny = dx * sinS + dy * cosS;
+			dx             = nx;
+			dy             = ny;
 		}
 	}
 
@@ -131,6 +140,8 @@ namespace ImGui
 	// The themed fill with the picture's UVs laid over it, so the cut-away corners clip it as they clip a frame
 	void AddThemedImage(ImDrawList* a_drawList, ImTextureID a_tex, const ImRect& a_bb, const ImVec2& a_uv0, const ImVec2& a_uv1, ImU32 a_col, float a_rounding, ImDrawFlags a_flags)
 	{
+		if (a_bb.GetWidth() <= 0.0f || a_bb.GetHeight() <= 0.0f)
+			return;
 		if (!UseInvertedCorners() || a_rounding <= 0.0f) {
 			a_drawList->AddImageRounded(a_tex, a_bb.Min, a_bb.Max, a_uv0, a_uv1, a_col, a_rounding, a_flags);
 			return;
@@ -487,17 +498,37 @@ namespace ImGui
 		if (plainMax > plainMin)
 			a_drawList->AddRectFilled({ plainMin, a_rect.Min.y }, { plainMax, a_rect.Max.y }, a_col);
 
+		// Fill corner-adjacent bands using trapezoidal segments along the curve (~12 strips instead of 1 quad per pixel)
 		auto columns = [&](float a_from, float a_to) {
-			for (float x = std::floor(a_from); x < a_to; x += 1.0f) {
-				const float x0 = std::max(x, a_from);
-				const float x1 = std::min(x + 1.0f, a_to);
-				if (x1 <= x0)
-					continue;
-
-				float top, bottom;
-				span((x0 + x1) * 0.5f, top, bottom);
-				if (bottom > top)
-					a_drawList->AddRectFilled({ x0, top }, { x1, bottom }, a_col);
+			const float width = a_to - a_from;
+			if (width <= 0.0f)
+				return;
+			const int   steps = std::clamp(static_cast<int>(std::ceil(width / 4.0f)), 1, 16);
+			const float step  = width / static_cast<float>(steps);
+			float       prevX = a_from;
+			float       prevTop, prevBot;
+			span(prevX, prevTop, prevBot);
+			for (int i = 1; i <= steps; ++i) {
+				const float nextX = (i == steps) ? a_to : (a_from + step * static_cast<float>(i));
+				float       nextTop, nextBot;
+				span(nextX, nextTop, nextBot);
+				if (prevBot > prevTop || nextBot > nextTop) {
+					const float t0 = std::min(prevTop, prevBot);
+					const float b0 = std::max(prevTop, prevBot);
+					const float t1 = std::min(nextTop, nextBot);
+					const float b1 = std::max(nextTop, nextBot);
+					if (b0 > t0 && b1 > t1) {
+						a_drawList->AddQuadFilled({ prevX, t0 }, { nextX, t1 }, { nextX, b1 }, { prevX, b0 }, a_col);
+					} else {
+						float midTop, midBot;
+						span((prevX + nextX) * 0.5f, midTop, midBot);
+						if (midBot > midTop)
+							a_drawList->AddRectFilled({ prevX, midTop }, { nextX, midBot }, a_col);
+					}
+				}
+				prevX   = nextX;
+				prevTop = nextTop;
+				prevBot = nextBot;
 			}
 		};
 

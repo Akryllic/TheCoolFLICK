@@ -47,8 +47,14 @@ namespace ImGui
 
 		if (!cache.empty()) {
 			std::filesystem::create_directories(cache.parent_path(), ec);
-			if (FAILED(DirectX::SaveToWICFile(*image->GetImage(0, 0, 0), DirectX::WIC_FLAGS_NONE, DirectX::GetWICCodec(DirectX::WIC_CODEC_PNG), cache.c_str()))) {
-				std::filesystem::remove(cache, ec);
+			// Write to a unique temp file then rename atomically so concurrent worker threads never read a partial PNG
+			const auto tmpPath = cache.wstring() + std::format(L".{}.tmp", ::GetCurrentThreadId());
+			if (SUCCEEDED(DirectX::SaveToWICFile(*image->GetImage(0, 0, 0), DirectX::WIC_FLAGS_NONE, DirectX::GetWICCodec(DirectX::WIC_CODEC_PNG), tmpPath.c_str()))) {
+				if (!MoveFileExW(tmpPath.c_str(), cache.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+					std::filesystem::remove(tmpPath, ec);
+				}
+			} else {
+				std::filesystem::remove(tmpPath, ec);
 			}
 		}
 
@@ -80,7 +86,7 @@ namespace ImGui
 				screenSize.width         = static_cast<std::uint32_t>(displaySize.x);
 				screenSize.height        = static_cast<std::uint32_t>(displaySize.y);
 			}
-			if (screenSize.height != meta.height && screenSize.width != meta.width) {
+			if (screenSize.height != meta.height || screenSize.width != meta.width) {
 				width  = screenSize.width;
 				height = screenSize.height;
 			}
@@ -110,6 +116,9 @@ namespace ImGui
 
 		// The texture and its view in one call, as Photo Mode makes them
 		const auto device = reinterpret_cast<ID3D11Device*>(renderer->GetRuntimeData().forwarder);
+		if (!device) {
+			return false;
+		}
 		const bool result = SUCCEEDED(DirectX::CreateShaderResourceView(device, image->GetImages(), 1, image->GetMetadata(), srView.ReleaseAndGetAddressOf()));
 
 		size.x = static_cast<float>(image->GetMetadata().width);
@@ -127,8 +136,9 @@ namespace ImGui
 			public:
 				static Workers& Get()
 				{
-					static Workers workers;
-					return workers;
+					// Heap-allocated intentionally so worker threads are never joined under the Windows DLL loader lock at process exit
+					static Workers* workers = new Workers();
+					return *workers;
 				}
 
 				void Queue(Request&& a_request)
@@ -221,6 +231,7 @@ namespace ImGui
 		namespace
 		{
 			std::mutex           g_lock;
+			std::atomic<bool>    g_hasPending{ false };
 			std::vector<Request> g_pending;
 
 			void Finish(const Request& a_request, bool a_success)
@@ -254,8 +265,8 @@ namespace ImGui
 						}
 					}
 
-					const auto outW = static_cast<std::size_t>(request.outSize.x);
-					const auto outH = static_cast<std::size_t>(request.outSize.y);
+					const auto outW = request.outSize.x > 0.0f ? static_cast<std::size_t>(request.outSize.x) : 0u;
+					const auto outH = request.outSize.y > 0.0f ? static_cast<std::size_t>(request.outSize.y) : 0u;
 					if (ok && outW > 0 && outH > 0 && (outW != pixels->GetMetadata().width || outH != pixels->GetMetadata().height)) {
 						auto resized = std::make_shared<DirectX::ScratchImage>();
 						ok           = SUCCEEDED(DirectX::Resize(*pixels->GetImage(0, 0, 0), outW, outH, DirectX::TEX_FILTER_FANT, *resized));
@@ -280,16 +291,29 @@ namespace ImGui
 		{
 			std::scoped_lock lock(g_lock);
 			g_pending.push_back(std::move(a_request));
+			g_hasPending.store(true, std::memory_order_release);
 		}
 
 		void OnFrame(ID3D11Device* a_device, ID3D11DeviceContext* a_context)
 		{
+			if (!g_hasPending.load(std::memory_order_acquire))
+				return;
+
 			std::vector<Request> requests;
 			{
 				std::scoped_lock lock(g_lock);
-				if (g_pending.empty())
+				if (g_pending.empty()) {
+					g_hasPending.store(false, std::memory_order_relaxed);
 					return;
+				}
 				requests.swap(g_pending);
+				g_hasPending.store(false, std::memory_order_relaxed);
+			}
+
+			if (!a_device || !a_context) {
+				for (const auto& request : requests)
+					Finish(request, false);
+				return;
 			}
 
 			// What FUCK's UI is about to be drawn onto, so it's the frame as shown, less the UI

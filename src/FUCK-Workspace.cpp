@@ -94,15 +94,33 @@ static void WriteJsonIfChanged(const T& a_data, const std::string& a_path)
 	}
 
 	// Unchanged, and still there (it may have been deleted by hand)
-	if (auto it = s_workspaceFiles.find(a_path); it != s_workspaceFiles.end() && it->second == buffer && fs::exists(a_path))
+	std::error_code ec;
+	if (auto it = s_workspaceFiles.find(a_path); it != s_workspaceFiles.end() && it->second == buffer && fs::exists(a_path, ec) && !ec)
 		return;
 
-	std::ofstream out(a_path, std::ios::binary | std::ios::trunc);
-	if (!out) {
-		logger::warn("Failed to write to {}", a_path);
+	const std::string tmpPath = a_path + ".tmp";
+	{
+		std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+		if (!out) {
+			logger::warn("Failed to write to {}", tmpPath);
+			return;
+		}
+		out.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+		if (!out.good()) {
+			logger::warn("Failed while writing {}", tmpPath);
+			out.close();
+			fs::remove(tmpPath, ec);
+			return;
+		}
+	}
+
+	const auto wTmp  = SKSE::stl::utf8_to_utf16(tmpPath).value_or(L"");
+	const auto wDest = SKSE::stl::utf8_to_utf16(a_path).value_or(L"");
+	if (wTmp.empty() || wDest.empty() || !MoveFileExW(wTmp.c_str(), wDest.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+		logger::warn("Failed to commit workspace file {}", a_path);
+		fs::remove(tmpPath, ec);
 		return;
 	}
-	out.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
 	s_workspaceFiles[a_path] = std::move(buffer);
 }
 
@@ -119,12 +137,17 @@ void FUCKMan::ApplyDefaultWindow()
 
 void FUCKMan::LoadWorkspace()
 {
-	float scale            = ImGui::Renderer::GetResolutionScale();
-	bool  mainWindowLoaded = false;
+	std::lock_guard wsLock(_workspaceLock);
+
+	float scale = ImGui::Renderer::GetResolutionScale();
+	if (scale < 0.1f)
+		scale = 1.0f;
+	bool            mainWindowLoaded = false;
+	std::error_code ec;
 
 	// Load global workspace settings. (Main Window, Groups & Tool Order)
 	std::string workspacePath = NormalisePath(Settings::GetSingleton()->GetWorkspacePath());
-	if (fs::exists(workspacePath)) {
+	if (fs::exists(workspacePath, ec) && !ec) {
 		WorkspaceSaveData sd;
 		std::string       wBuffer;
 		if (auto err = glz::read_file_json(sd, workspacePath, wBuffer); !err) {
@@ -172,8 +195,11 @@ void FUCKMan::LoadWorkspace()
 
 	// Load per-plugin tool states and window geometries.
 	std::string toolsPath = Settings::GetSingleton()->GetToolsPath();
-	if (fs::exists(toolsPath)) {
-		for (const auto& entry : fs::directory_iterator(toolsPath)) {
+	ec.clear();
+	if (fs::exists(toolsPath, ec) && !ec) {
+		for (const auto& entry : fs::directory_iterator(toolsPath, ec)) {
+			if (ec)
+				break;
 			if (entry.path().extension() == ".json") {
 				std::string pluginName = entry.path().stem().string();
 				std::string path       = NormalisePath(entry.path());
@@ -238,6 +264,8 @@ void FUCKMan::FlushWorkspace(bool a_force)
 
 void FUCKMan::WriteWorkspace()
 {
+	std::lock_guard wsLock(_workspaceLock);
+
 	WorkspaceSaveData         sd;
 	StringMap<PluginSaveData> pdMap;
 
@@ -304,9 +332,9 @@ void FUCKMan::WriteWorkspace()
 		std::string winId  = key.substr(pipe + 1);
 
 		const FUCK::IWindow* registered = nullptr;
-		for (auto* w : _windows) {
-			if (w->PluginName() == plugin && w->Id() == winId) {
-				registered = w;
+		for (const auto& w : _windows) {
+			if (!w.removed && w.window && w.pluginName == plugin && w.id == winId) {
+				registered = w.window;
 				break;
 			}
 		}
@@ -375,14 +403,16 @@ void FUCKMan::WriteWorkspace()
 	}
 
 	// Commit Workspace Settings
-	std::string workspacePath = NormalisePath(Settings::GetSingleton()->GetWorkspacePath());
-	fs::create_directories(Settings::Core.GetConfigDirectory());
+	std::error_code dirEc;
+	std::string     workspacePath = NormalisePath(Settings::GetSingleton()->GetWorkspacePath());
+	fs::create_directories(Settings::Core.GetConfigDirectory(), dirEc);
 	if (!s_workspaceUnreadable)
 		WriteJsonIfChanged(sd, workspacePath);
 
 	// Commit Per-Plugin Settings
 	std::string toolsPath = Settings::GetSingleton()->GetToolsPath();
-	fs::create_directories(toolsPath);
+	dirEc.clear();
+	fs::create_directories(toolsPath, dirEc);
 
 	for (const auto& [plugin, pd] : pdMap) {
 		if (s_unreadablePluginFiles.contains(plugin))

@@ -22,4 +22,7 @@ public:
 	}
 
 	bool _isOpen = false;
+	std::atomic<bool> _pendingRevert{ false };
+
+	void ProcessPendingRevert();
 };

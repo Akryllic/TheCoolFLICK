@@ -75,6 +75,7 @@ void FUCKMan::RegisterTool(FUCK::ITool* a_tool)
 	logger::info("FUCK: Registering Tool '{}' for plugin '{}'", a_tool->Name(), a_tool->PluginName());
 	std::lock_guard lock(_pendingLock);
 	_pendingCommands.push_back({ PendingCommand::Type::kAddTool, a_tool, nullptr });
+	_hasPendingCommands.store(true, std::memory_order_release);
 }
 
 void FUCKMan::RegisterWindow(FUCK::IWindow* a_window)
@@ -86,6 +87,7 @@ void FUCKMan::RegisterWindow(FUCK::IWindow* a_window)
 	logger::info("FUCK: Registering Window '{}' for plugin '{}'", a_window->Id(), a_window->PluginName());
 	std::lock_guard lock(_pendingLock);
 	_pendingCommands.push_back({ PendingCommand::Type::kAddWindow, nullptr, a_window });
+	_hasPendingCommands.store(true, std::memory_order_release);
 }
 
 void FUCKMan::UnregisterWindow(FUCK::IWindow* a_window)
@@ -93,14 +95,48 @@ void FUCKMan::UnregisterWindow(FUCK::IWindow* a_window)
 	if (!a_window)
 		return;
 
-	// Out of the snapshot straight away, so EnumerateHUDWidgets() doesn't hand it out before the flush
+	// Out of the snapshot straight away so EnumerateHUDWidgets() never sees it after return
 	{
 		std::lock_guard lock(_snapshotLock);
 		std::erase(_windowSnapshot, a_window);
 	}
 
-	std::lock_guard lock(_pendingLock);
-	_pendingCommands.push_back({ PendingCommand::Type::kRemoveWindow, nullptr, a_window });
+	// Cancel any queued registration for this pointer before synchronizing with active draws
+	{
+		std::lock_guard lock(_pendingLock);
+		std::erase_if(_pendingCommands, [a_window](const PendingCommand& a_cmd) {
+			return a_cmd.window == a_window;
+		});
+	}
+
+	// Serialize with Draw() and ProcessInputQueue() so the pointer is never dereferenced after return
+	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+
+	auto it = std::find_if(_windows.begin(), _windows.end(), [a_window](const WindowEntry& a_entry) {
+		return a_entry.window == a_window && !a_entry.removed;
+	});
+	if (it != _windows.end()) {
+		// Keep persisted layout geometry while dropping live state, using cached key (no virtual call)
+		if (it->state) {
+			WindowState kept;
+			kept.pos             = it->state->pos;
+			kept.size            = it->state->size;
+			kept.hasLoadedPos    = it->state->hasLoadedPos;
+			kept.isCollapsed     = it->state->isCollapsed;
+			kept.preCollapseSize = it->state->preCollapseSize;
+			kept.scale           = it->state->scale;
+			kept.rotation        = it->state->rotation;
+			*it->state           = kept;
+		}
+		EraseWindowFadeState(it->key);
+
+		if (_windowIterDepth > 0) {
+			it->removed = true;
+			it->window  = nullptr;
+		} else {
+			_windows.erase(it);
+		}
+	}
 }
 
 // Queued with registrations, so it's safe from any thread and the rebuild includes tools registered alongside it
@@ -108,19 +144,38 @@ void FUCKMan::RefreshTools()
 {
 	std::lock_guard lock(_pendingLock);
 	_pendingCommands.push_back({ PendingCommand::Type::kRefreshTools, nullptr, nullptr });
+	_hasPendingCommands.store(true, std::memory_order_release);
+}
+
+void FUCKMan::CompactRemovedWindows()
+{
+	if (_windowIterDepth > 0)
+		return;
+	std::erase_if(_windows, [](const WindowEntry& a_entry) {
+		return a_entry.removed || !a_entry.window;
+	});
 }
 
 void FUCKMan::FlushPendingRegistrations()
 {
+	CompactRemovedWindows();
+
+	if (!_hasPendingCommands.load(std::memory_order_acquire))
+		return;
+
 	std::vector<PendingCommand> commands;
 	{
 		std::lock_guard lock(_pendingLock);
-		if (_pendingCommands.empty())
+		if (_pendingCommands.empty()) {
+			_hasPendingCommands.store(false, std::memory_order_relaxed);
 			return;
+		}
 		commands = std::move(_pendingCommands);
 		_pendingCommands.clear();
+		_hasPendingCommands.store(false, std::memory_order_relaxed);
 	}
 
+	bool windowsChanged = false;
 	for (auto& cmd : commands) {
 		switch (cmd.type) {
 		case PendingCommand::Type::kAddTool:
@@ -140,38 +195,26 @@ void FUCKMan::FlushPendingRegistrations()
 		case PendingCommand::Type::kAddWindow:
 			{
 				auto* win = cmd.window;
-				if (std::find(_windows.begin(), _windows.end(), win) != _windows.end())
-					break;
-				auto it = std::find_if(_windows.begin(), _windows.end(), [&](FUCK::IWindow* existing) {
-					return existing && (strcmp(existing->Id(), win->Id()) == 0) && (strcmp(existing->PluginName(), win->PluginName()) == 0);
-				});
-				if (it == _windows.end())
-					_windows.push_back(win);
-				break;
-			}
-		case PendingCommand::Type::kRemoveWindow:
-			{
-				auto* win = cmd.window;
-				auto  it  = std::find(_windows.begin(), _windows.end(), win);
-				if (it != _windows.end()) {
-					// Only what the window was doing is dropped. Where the user put it is kept, so it's still saved,
-					// and a window registered again later comes back where it was
-					std::string key = std::format("{}|{}", win->PluginName(), win->Id());
-					if (auto st = s_windowStates.find(key); st != s_windowStates.end()) {
-						WindowState kept;
-						kept.pos             = st->second.pos;
-						kept.size            = st->second.size;
-						kept.hasLoadedPos    = st->second.hasLoadedPos;
-						kept.isCollapsed     = st->second.isCollapsed;
-						kept.preCollapseSize = st->second.preCollapseSize;
-						kept.scale           = st->second.scale;
-						kept.rotation        = st->second.rotation;
-						st->second           = kept;
-					}
-					_windows.erase(it);
+				auto  dup = std::find_if(_windows.begin(), _windows.end(), [&](const WindowEntry& existing) {
+                    return !existing.removed && existing.window &&
+                           (existing.window == win ||
+                            (existing.id == win->Id() && existing.pluginName == win->PluginName()));
+                });
+				if (dup == _windows.end()) {
+					WindowEntry entry;
+					entry.window     = win;
+					entry.pluginName = win->PluginName();
+					entry.id         = win->Id();
+					entry.key        = std::format("{}|{}", entry.pluginName, entry.id);
+					entry.fadeName   = std::format("###{}", entry.key);
+					entry.state      = &s_windowStates[entry.key];
+					_windows.push_back(std::move(entry));
+					windowsChanged = true;
 				}
 				break;
 			}
+		case PendingCommand::Type::kRemoveWindow:
+			break;
 		case PendingCommand::Type::kRefreshTools:
 			// The layout reads each tool's name, group and visibility when it's rebuilt
 			MarkLayoutDirty();
@@ -179,9 +222,15 @@ void FUCKMan::FlushPendingRegistrations()
 		}
 	}
 
-	// The windows may have changed, so refresh the copy other threads list them from
-	std::lock_guard lock(_snapshotLock);
-	_windowSnapshot = _windows;
+	if (windowsChanged) {
+		std::lock_guard lock(_snapshotLock);
+		_windowSnapshot.clear();
+		_windowSnapshot.reserve(_windows.size());
+		for (const auto& entry : _windows) {
+			if (!entry.removed && entry.window)
+				_windowSnapshot.push_back(entry.window);
+		}
+	}
 }
 
 // ==================================================
@@ -193,22 +242,41 @@ void FUCKMan::EnumerateHUDWidgets(void* a_userdata, void (*a_callback)(const cha
 	if (!a_callback)
 		return;
 
-	// Copied out, so the callback can call back into FUCK without holding the lock
-	std::vector<FUCK::IWindow*> windows;
+	struct HudWidgetInfo
+	{
+		std::string pluginName;
+		std::string id;
+		std::string title;
+	};
+
+	// Snapshot owned strings while holding _snapshotLock so UnregisterWindow() cannot return
+	// and allow the plugin to destroy the IWindow before its virtual methods finish.
+	std::vector<HudWidgetInfo> widgets;
 	{
 		std::lock_guard lock(_snapshotLock);
-		windows = _windowSnapshot;
+		widgets.reserve(_windowSnapshot.size());
+		for (auto* win : _windowSnapshot) {
+			if (win && (win->GetFlags() & FUCK::WindowFlags::kHideWithHUD)) {
+				const char* plugin = win->PluginName();
+				const char* id     = win->Id();
+				const char* title  = win->Title();
+				widgets.push_back({
+					plugin ? plugin : "",
+					id ? id : "",
+					title ? title : ""
+				});
+			}
+		}
 	}
 
-	for (auto* win : windows) {
-		if (win && (win->GetFlags() & FUCK::WindowFlags::kHideWithHUD))
-			a_callback(win->PluginName(), win->Id(), win->Title(), a_userdata);
+	for (const auto& w : widgets) {
+		a_callback(w.pluginName.c_str(), w.id.c_str(), w.title.c_str(), a_userdata);
 	}
 }
 
 void FUCKMan::SetWindowAlphaOverride(const char* a_pluginName, const char* a_windowId, float a_alpha)
 {
-	if (!a_pluginName || !a_windowId)
+	if (!a_pluginName || !a_windowId || !std::isfinite(a_alpha))
 		return;
 
 	std::string     key = std::format("{}|{}", a_pluginName, a_windowId);
@@ -217,21 +285,21 @@ void FUCKMan::SetWindowAlphaOverride(const char* a_pluginName, const char* a_win
 		_alphaOverrides.erase(key);
 	else
 		_alphaOverrides[key] = std::min(a_alpha, 1.0f);
+	_hasAlphaOverrides.store(!_alphaOverrides.empty(), std::memory_order_release);
 }
 
-float FUCKMan::GetHUDWidgetAlpha(const FUCK::IWindow* a_win, FUCK::WindowFlags a_flags) const
+float FUCKMan::GetHUDWidgetAlpha(const std::string& a_key, FUCK::WindowFlags a_flags) const
 {
 	// Only HUD widgets take it, and an editable one stays fully shown while the FUCK menu is open, so it can be placed
 	if (!(a_flags & FUCK::WindowFlags::kHideWithHUD))
 		return 1.0f;
-	if (_isOpen && (a_flags & FUCK::WindowFlags::kEditable))
+	if (_isOpen.load(std::memory_order_relaxed) && (a_flags & FUCK::WindowFlags::kEditable))
+		return 1.0f;
+	if (!_hasAlphaOverrides.load(std::memory_order_acquire))
 		return 1.0f;
 
 	std::lock_guard lock(_alphaLock);
-	if (_alphaOverrides.empty())
-		return 1.0f;
-
-	auto it = _alphaOverrides.find(std::format("{}|{}", a_win->PluginName(), a_win->Id()));
+	auto            it = _alphaOverrides.find(a_key);
 	return it != _alphaOverrides.end() ? it->second : 1.0f;
 }
 
@@ -239,48 +307,70 @@ float FUCKMan::GetHUDWidgetAlpha(const FUCK::IWindow* a_win, FUCK::WindowFlags a
 // Engine State Synchronization
 // ==================================================
 
-bool FUCKMan::IsWindowSuppressed(const FUCK::IWindow* win) const
+FUCKMan::FrameUIContext FUCKMan::QueryFrameUIContext() const
 {
-	if (!win->IsOpen())
-		return true;
+	FrameUIContext ctx;
+	ctx.gameHUDHidden     = _isGameHUDHidden.load(std::memory_order_acquire);
+	ctx.hasAlphaOverrides = _hasAlphaOverrides.load(std::memory_order_acquire);
 
-	FUCK::WindowFlags userFlags = win->GetFlags();
+	if (auto ui = RE::UI::GetSingleton()) {
+		if (!REL::Module::IsVR())
+			ctx.menusHidden = !ui->IsShowingMenus();
 
-	// Check 'tm' console command. Flat only: see the same VR gate in
-	// Draw()'s main workspace menu render pass.
-	if (!REL::Module::IsVR() && !(userFlags & FUCK::WindowFlags::kRenderDuringTM)) {
-		if (auto ui = RE::UI::GetSingleton()) {
-			if (!ui->IsShowingMenus())
-				return true;
-		}
-	}
-
-	// Check game menu and camera states.
-	if (userFlags & FUCK::WindowFlags::kCloseOnGameMenu) {
-		if (auto ui = RE::UI::GetSingleton()) {
-			for (const auto& m : s_closeOnOpen) {
+		// Fast path: during normal gameplay only HUDMenu sits on the stack
+		const auto stackSize = ui->menuStack.size();
+		if (stackSize > 0 && !(stackSize == 1 && ui->IsMenuOpen(RE::HUDMenu::MENU_NAME))) {
+			static const auto kCloseOnOpenFixed = []() {
+				std::array<RE::BSFixedString, s_closeOnOpen.size()> arr;
+				for (std::size_t i = 0; i < s_closeOnOpen.size(); ++i)
+					arr[i] = s_closeOnOpen[i];
+				return arr;
+			}();
+			for (const auto& m : kCloseOnOpenFixed) {
 				if (ui->IsMenuOpen(m)) {
-					return true;
+					ctx.closeOnOpenMenuOpen = true;
+					break;
 				}
 			}
 		}
+	}
 
-		if (auto camera = RE::PlayerCamera::GetSingleton(); camera && camera->currentState) {
-			const auto activeID = camera->currentState->id;
-			// VR inserts kVR before kThirdPerson, shifting kBleedout; kVATS/kAutoVanity are unshifted
-			const auto bleedoutID = REL::Module::IsVR() ? RE::CameraState::kVRBleedout : RE::CameraState::kBleedout;
-			if (activeID == RE::CameraState::kVATS ||
-				activeID == bleedoutID             ||
-				activeID == RE::CameraState::kAutoVanity) {
-				return true;
-			}
+	if (auto camera = RE::PlayerCamera::GetSingleton(); camera && camera->currentState) {
+		const auto activeID   = camera->currentState->id;
+		// VR inserts kVR before kThirdPerson, shifting kBleedout; kVATS/kAutoVanity are unshifted
+		const auto bleedoutID = REL::Module::IsVR() ? RE::CameraState::kVRBleedout : RE::CameraState::kBleedout;
+		if (activeID == RE::CameraState::kVATS ||
+			activeID == bleedoutID             ||
+			activeID == RE::CameraState::kAutoVanity) {
+			ctx.cameraSuppressed = true;
 		}
 	}
 
+	return ctx;
+}
+
+bool FUCKMan::IsWindowSuppressed(const WindowEntry& a_entry, const FrameUIContext& a_ctx) const
+{
+	if (a_entry.removed || !a_entry.window || !a_entry.window->IsOpen())
+		return true;
+
+	const FUCK::WindowFlags userFlags = a_entry.window->GetFlags();
+
+	// Check 'tm' console command. Flat only: see the same VR gate in
+	// Draw()'s main workspace menu render pass.
+	if (a_ctx.menusHidden && !(userFlags & FUCK::WindowFlags::kRenderDuringTM))
+		return true;
+
+	// Check game menu and camera states.
+	if ((userFlags & FUCK::WindowFlags::kCloseOnGameMenu) && (a_ctx.closeOnOpenMenuOpen || a_ctx.cameraSuppressed))
+		return true;
+
 	// Hide while the game hides its HUD, or while a HUD manager has faded it right out.
 	// An editable window stays while the FUCK menu is open, so it can still be placed
-	if ((userFlags & FUCK::WindowFlags::kHideWithHUD) && !(_isOpen && (userFlags & FUCK::WindowFlags::kEditable))) {
-		if (IsGameHUDHidden() || GetHUDWidgetAlpha(win, userFlags) <= 0.001f)
+	if ((userFlags & FUCK::WindowFlags::kHideWithHUD) && !(_isOpen.load(std::memory_order_relaxed) && (userFlags & FUCK::WindowFlags::kEditable))) {
+		if (a_ctx.gameHUDHidden)
+			return true;
+		if (a_ctx.hasAlphaOverrides && GetHUDWidgetAlpha(a_entry.key, userFlags) <= 0.001f)
 			return true;
 	}
 
@@ -344,142 +434,141 @@ static bool ReadGameHUDHidden(bool a_skipOwnPush)
 
 void FUCKMan::RefreshGameHUDState()
 {
+	// Skip Scaleform UI task work when no kHideWithHUD window is open and nobody queried IsGameHUDHidden()
+	bool needRead = _hudStateRequested.exchange(false, std::memory_order_relaxed);
+	if (!needRead) {
+		for (const auto& entry : _windows) {
+			if (!entry.removed && entry.window && entry.window->IsOpen() &&
+				(entry.window->GetFlags() & FUCK::WindowFlags::kHideWithHUD)) {
+				needRead = true;
+				break;
+			}
+		}
+	}
+	if (!needRead)
+		return;
+
 	// One reading in flight at a time, so the result is at most a frame old
-	if (_hudReadQueued.exchange(true))
+	if (_hudReadQueued.exchange(true, std::memory_order_acq_rel))
 		return;
 
 	auto* tasks = SKSE::GetTaskInterface();
 	if (!tasks) {
-		_hudReadQueued.store(false);
+		_hudReadQueued.store(false, std::memory_order_release);
 		return;
 	}
 
 	// FUCK pushes WorldMapMode itself while its menu or a kHideHUD window is open (flat only). Read past it
-	const bool skipOwnPush = _isHudHidden && !REL::Module::IsVR();
+	bool skipOwnPush = false;
+	{
+		std::lock_guard lock(_gameStateLock);
+		skipOwnPush = _isHudHidden && !REL::Module::IsVR();
+	}
 
 	tasks->AddUITask([this, skipOwnPush]() {
-		_isGameHUDHidden.store(ReadGameHUDHidden(skipOwnPush));
-		_hudReadQueued.store(false);
+		_isGameHUDHidden.store(ReadGameHUDHidden(skipOwnPush), std::memory_order_release);
+		_hudReadQueued.store(false, std::memory_order_release);
 	});
 }
 
-void FUCKMan::UpdateGameState()
+void FUCKMan::PublishImGuiCaptureState()
 {
-	bool targetSoft    = _apiSoftPause || !_apiSoftPausers.empty() || MANAGER(Camera)->IsPausing();
-	bool targetHard    = _apiHardPause || !_apiHardPausers.empty();
-	bool targetBlur    = false;
-	bool targetHideHUD = false;
-	bool targetVanity  = _isVanityBlocked || !_apiVanityBlockers.empty() || MANAGER(Camera)->BlocksVanity();
+	if (!ImGui::GetCurrentContext())
+		return;
+	const auto& io = ImGui::GetIO();
+	_captureSnapshot.wantCaptureKeyboard.store(io.WantCaptureKeyboard, std::memory_order_relaxed);
+	_captureSnapshot.wantCaptureMouse.store(io.WantCaptureMouse, std::memory_order_relaxed);
+	_captureSnapshot.wantTextInput.store(io.WantTextInput, std::memory_order_relaxed);
+	_captureSnapshot.mouseDownLeft.store(ImGui::IsMouseDown(ImGuiMouseButton_Left), std::memory_order_relaxed);
+	_captureSnapshot.mousePosX.store(io.MousePos.x, std::memory_order_relaxed);
+	_captureSnapshot.mousePosY.store(io.MousePos.y, std::memory_order_relaxed);
+	_captureSnapshot.valid.store(true, std::memory_order_release);
+}
 
-	// Main menu state.
-	if (_isOpen) {
-		targetVanity  = true;
-		targetHideHUD = true;
-		if (_cfg.globalPauseType == PauseType::kSoft)
-			targetSoft = true;
-		if (_cfg.globalPauseType == PauseType::kHard)
-			targetHard = true;
+void FUCKMan::GetCachedImGuiCapture(bool& a_kbd, bool& a_mouse, bool& a_text) const
+{
+	if (!_captureSnapshot.valid.load(std::memory_order_acquire)) {
+		a_kbd = a_mouse = a_text = false;
+		return;
 	}
+	a_kbd   = _captureSnapshot.wantCaptureKeyboard.load(std::memory_order_relaxed);
+	a_mouse = _captureSnapshot.wantCaptureMouse.load(std::memory_order_relaxed);
+	a_text  = _captureSnapshot.wantTextInput.load(std::memory_order_relaxed);
+}
 
-	// Window overrides (skip if suppressed by game state).
-	for (auto* win : _windows) {
-		if (!IsWindowSuppressed(win)) {
-			FUCK::WindowFlags f = win->GetFlags();
-
-			if (f & FUCK::WindowFlags::kPauseSoft)
-				targetSoft = true;
-			if (f & FUCK::WindowFlags::kPauseHard)
-				targetHard = true;
-			if (f & FUCK::WindowFlags::kBlurBackground)
-				targetBlur = true;
-			if (f & FUCK::WindowFlags::kBlockVanity)
-				targetVanity = true;
-			if (f & FUCK::WindowFlags::kHideHUD)
-				targetHideHUD = true;
-		}
-	}
-
-	// By the keyboard, as a paused movie wouldn't act on the keys a kPassKeyboardToGame window lets through.
-	const bool blockInput = IsKeyboardBlocked();
-	const bool cameraOnly = blockInput && MANAGER(Camera)->IsBlockingInput() && !IsInputBlocked(false);
-
-	// Apply States
-	// Draw() gets here on the render thread, Close() and the input hook on others. Everything above asks the windows,
-	// which is other mods' code, so the lock starts after it.
+void FUCKMan::ApplyGameStateOnMainThread()
+{
 	std::lock_guard lock(_gameStateLock);
-
-	// HUD
-	if (targetHideHUD != _isHudHidden) {
-		// Flat only: there the menu draws over the game HUD, so it borrows the
-		// WorldMapMode push to hide it. In VR the menu lives on ImGuiVRHelper's
-		// in-scene panel instead, and mods that watch HUD-mode messages (e.g.
-		// KillFeed) would misread the push as the world map opening.
-		if (!REL::Module::IsVR()) {
-			targetHideHUD ? RE::SendHUDMessage::PushHUDMode("WorldMapMode") : RE::SendHUDMessage::PopHUDMode("WorldMapMode");
-		}
-		_isHudHidden = targetHideHUD;
-	}
+	const auto      desired = _desiredGameState;
 
 	// Soft Pause
-	if (targetSoft != _isGameSoftPaused) {
+	if (desired.soft != _isGameSoftPaused) {
 		if (auto main = RE::Main::GetSingleton())
-			main->GetRuntimeData().freezeTime = targetSoft;
-		_isGameSoftPaused = targetSoft;
+			main->GetRuntimeData().freezeTime = desired.soft;
+		_isGameSoftPaused = desired.soft;
 	}
 
 	// Hard Pause
-	if (targetHard != _isGameHardPaused) {
+	if (desired.hard != _isGameHardPaused) {
 		if (auto ui = RE::UI::GetSingleton()) {
-			targetHard ? ui->numPausesGame++ : ui->numPausesGame--;
+			if (desired.hard) {
+				ui->numPausesGame++;
+			} else if (ui->numPausesGame > 0) {
+				ui->numPausesGame--;
+			}
 		}
-		_isGameHardPaused = targetHard;
+		_isGameHardPaused = desired.hard;
 	}
 
 	// Blur
-	if (targetBlur != _isGameBlurred) {
-		auto bm = RE::UIBlurManager::GetSingleton();
-		targetBlur ? bm->IncrementBlurCount() : bm->DecrementBlurCount();
-		_isGameBlurred = targetBlur;
-	}
-
-	// Vanity
-	if (targetVanity && RE::PlayerCamera::GetSingleton()) {
-		RE::PlayerCamera::GetSingleton()->GetRuntimeData2().idleTimer = 0.0f;
+	if (desired.blur != _isGameBlurred) {
+		if (auto bm = RE::UIBlurManager::GetSingleton()) {
+			desired.blur ? bm->IncrementBlurCount() : bm->DecrementBlurCount();
+		}
+		_isGameBlurred = desired.blur;
 	}
 
 	// RaceMenu's movie handles sculpt mouse releases and schedules the slider reload after loading a preset.
-	// Input stays filtered while the movie advances.
+	// Input stays filtered while the movie advances. Scaleform calls stay strictly on the UI/main thread.
 	if (auto ui = RE::UI::GetSingleton()) {
-		if (blockInput) {
+		if (desired.blockInput) {
 			for (auto& [name, entry] : ui->menuMap) {
 				if (entry.menu && entry.menu->OnStack() && entry.menu->uiMovie) {
-					if (name == RE::CursorMenu ::MENU_NAME ||
-						name == RE::Console ::MENU_NAME ||
+					if (name == RE::CursorMenu::MENU_NAME ||
+						name == RE::Console::MENU_NAME ||
 						name == RE::LoadingMenu::MENU_NAME ||
-						name == RE::HUDMenu ::MENU_NAME ||
-						name == RE::FaderMenu ::MENU_NAME) {
+						name == RE::HUDMenu::MENU_NAME ||
+						name == RE::FaderMenu::MENU_NAME) {
 						continue;
 					}
+					const std::string_view nameView(name.c_str());
 					if (name == RE::RaceSexMenu::MENU_NAME) {
 						RE::GFxValue timer;
-						const auto pendingReload = [&](const char* path) {
-							return entry.menu->uiMovie->GetVariable(&timer, path) && timer.IsNumber();
-						};
-						if (cameraOnly || pendingReload("_root.RaceSexMenuBaseInstance.RaceSexPanelsInstance._reloadInterval") ||
+						const auto   pendingReload = [&](const char* path) {
+                            return entry.menu->uiMovie->GetVariable(&timer, path) && timer.IsNumber();
+                        };
+						if (desired.cameraOnly || pendingReload("_root.RaceSexMenuBaseInstance.RaceSexPanelsInstance._reloadInterval") ||
 							pendingReload("root1.Menu_mc._reloadInterval")) {
-							if (_pausedMenus.erase(name.c_str()) != 0)
+							if (auto it = _pausedMenus.find(nameView); it != _pausedMenus.end()) {
+								_pausedMenus.erase(it);
 								entry.menu->uiMovie->SetPause(false);
+							}
 							continue;
 						}
 					}
-					if (_pausedMenus.find(name.c_str()) == _pausedMenus.end()) {
-						entry.menu->uiMovie->SetPause(true);
-						_pausedMenus.insert(name.c_str());
+					auto* movie = entry.menu->uiMovie.get();
+					auto  it    = _pausedMenus.find(nameView);
+					if (it == _pausedMenus.end() || it->second != movie) {
+						movie->SetPause(true);
+						if (it == _pausedMenus.end())
+							_pausedMenus.emplace(std::string(nameView), movie);
+						else
+							it->second = movie;
 					}
 				}
 			}
 		} else if (!_pausedMenus.empty()) {
-			for (const auto& name : _pausedMenus) {
+			for (const auto& [name, pausedMovie] : _pausedMenus) {
 				auto menu = ui->GetMenu(name);
 				if (menu && menu->uiMovie) {
 					menu->uiMovie->SetPause(false);
@@ -487,6 +576,157 @@ void FUCKMan::UpdateGameState()
 			}
 			_pausedMenus.clear();
 		}
+	}
+}
+
+void FUCKMan::UpdateGameState(const FrameUIContext* a_ctx)
+{
+	bool apiSoft   = _apiSoftPause.load(std::memory_order_relaxed);
+	bool apiHard   = _apiHardPause.load(std::memory_order_relaxed);
+	bool apiVanity = _isVanityBlocked.load(std::memory_order_relaxed);
+	if (_hasApiOverrides.load(std::memory_order_acquire)) {
+		std::lock_guard lock(_apiOverrideLock);
+		apiSoft   = apiSoft || !_apiSoftPausers.empty();
+		apiHard   = apiHard || !_apiHardPausers.empty();
+		apiVanity = apiVanity || !_apiVanityBlockers.empty();
+	}
+
+	DesiredGameState target;
+	target.soft   = apiSoft || MANAGER(Camera)->IsPausing();
+	target.hard   = apiHard;
+	target.vanity = apiVanity || MANAGER(Camera)->BlocksVanity();
+
+	const bool menuOpen = _isOpen.load(std::memory_order_acquire);
+
+	// Main menu state.
+	if (menuOpen) {
+		target.vanity  = true;
+		target.hideHUD = true;
+		if (_cfg.globalPauseType == PauseType::kSoft)
+			target.soft = true;
+		if (_cfg.globalPauseType == PauseType::kHard)
+			target.hard = true;
+	}
+
+	const FrameUIContext localCtx = a_ctx ? *a_ctx : QueryFrameUIContext();
+
+	// Window overrides (skip if suppressed by game state).
+	{
+		std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+		++_windowIterDepth;
+		for (const auto& entry : _windows) {
+			if (!IsWindowSuppressed(entry, localCtx)) {
+				const FUCK::WindowFlags f = entry.window->GetFlags();
+
+				if (f & FUCK::WindowFlags::kPauseSoft)
+					target.soft = true;
+				if (f & FUCK::WindowFlags::kPauseHard)
+					target.hard = true;
+				if (f & FUCK::WindowFlags::kBlurBackground)
+					target.blur = true;
+				if (f & FUCK::WindowFlags::kBlockVanity)
+					target.vanity = true;
+				if (f & FUCK::WindowFlags::kHideHUD)
+					target.hideHUD = true;
+			}
+		}
+		--_windowIterDepth;
+	}
+
+	// By the keyboard, as a paused movie wouldn't act on the keys a kPassKeyboardToGame window lets through.
+	target.blockInput = IsKeyboardBlocked();
+	target.cameraOnly = target.blockInput && MANAGER(Camera)->IsBlockingInput() && !IsBlocked(false, false, &localCtx);
+
+	// Vanity timer reset is a single float write
+	if (target.vanity) {
+		if (auto cam = RE::PlayerCamera::GetSingleton())
+			cam->GetRuntimeData2().idleTimer = 0.0f;
+	}
+
+	bool needsMainThreadSync = false;
+	{
+		std::lock_guard lock(_gameStateLock);
+		_desiredGameState = target;
+
+		// HUD mode pushes go through Skyrim's thread-safe UIMessageQueue
+		if (target.hideHUD != _isHudHidden) {
+			if (!REL::Module::IsVR()) {
+				target.hideHUD ? RE::SendHUDMessage::PushHUDMode("WorldMapMode") : RE::SendHUDMessage::PopHUDMode("WorldMapMode");
+			}
+			_isHudHidden = target.hideHUD;
+		}
+
+		needsMainThreadSync =
+			(target.soft != _isGameSoftPaused) ||
+			(target.hard != _isGameHardPaused) ||
+			(target.blur != _isGameBlurred) ||
+			target.blockInput ||
+			!_pausedMenus.empty();
+	}
+
+	if (!needsMainThreadSync)
+		return;
+
+	const auto mainTid = _mainThreadId.load(std::memory_order_relaxed);
+	if (mainTid == 0 || ::GetCurrentThreadId() == mainTid) {
+		ApplyGameStateOnMainThread();
+	} else if (!_gameStateSyncQueued.exchange(true, std::memory_order_acq_rel)) {
+		if (auto* tasks = SKSE::GetTaskInterface()) {
+			tasks->AddUITask([this]() {
+				_gameStateSyncQueued.store(false, std::memory_order_release);
+				ApplyGameStateOnMainThread();
+			});
+		} else {
+			_gameStateSyncQueued.store(false, std::memory_order_release);
+		}
+	}
+}
+
+void FUCKMan::OnPreLoadGame()
+{
+	// Close the menu and clear applied engine pause/blur/HUD counters before Skyrim resets its UI state on load
+	{
+		std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+		if (_isOpen.exchange(false, std::memory_order_acq_rel)) {
+			FUCK::AbortBinding();
+			if (_activeTool)
+				_activeTool->OnClose();
+			ClearEditableInteractions();
+			FlushWorkspace(true);
+		}
+		_overConsole.store(false, std::memory_order_relaxed);
+		_forceCursor.store(false, std::memory_order_relaxed);
+		_anyWindowWasOpen.store(false, std::memory_order_relaxed);
+		for (auto& entry : _windows) {
+			if (entry.state)
+				entry.state->wasOpen = false;
+		}
+	}
+
+	{
+		std::lock_guard lock(_gameStateLock);
+		if (_isGameHardPaused) {
+			if (auto ui = RE::UI::GetSingleton(); ui && ui->numPausesGame > 0)
+				ui->numPausesGame--;
+			_isGameHardPaused = false;
+		}
+		if (_isGameSoftPaused) {
+			if (auto main = RE::Main::GetSingleton())
+				main->GetRuntimeData().freezeTime = false;
+			_isGameSoftPaused = false;
+		}
+		if (_isGameBlurred) {
+			if (auto bm = RE::UIBlurManager::GetSingleton())
+				bm->DecrementBlurCount();
+			_isGameBlurred = false;
+		}
+		if (_isHudHidden) {
+			if (!REL::Module::IsVR())
+				RE::SendHUDMessage::PopHUDMode("WorldMapMode");
+			_isHudHidden = false;
+		}
+		_pausedMenus.clear();
+		_desiredGameState = {};
 	}
 }
 
@@ -505,22 +745,27 @@ bool FUCKMan::ProcessAsyncInput(const RE::InputEvent* const* a_event)
 		consumed = true;
 	}
 
+	const bool           menuOpen = _isOpen.load(std::memory_order_acquire);
+	const FrameUIContext ctx      = QueryFrameUIContext();
+
 	// Make sure we skip the global Escape-to-Close override if rebinding
-	if (!consumed && !wasBinding && (_isOpen || IsInputBlocked())) {
+	if (!consumed && !wasBinding && (menuOpen || IsBlocked(true, false, &ctx))) {
 		// ESC / Close Logic (Priority over Global Hotkeys)
 		if (MANAGER(Input)->IsInputReleased(a_event, Hotkeys::Manager::EscapeKey())) {
 			bool handled = false;
 
 			// A. Close Child Windows with kCloseOnEsc flag
-			for (auto* win : _windows) {
-				if (!IsWindowSuppressed(win) && (win->GetFlags() & FUCK::WindowFlags::kCloseOnEsc)) {
-					win->SetOpen(false);
+			++_windowIterDepth;
+			for (const auto& entry : _windows) {
+				if (!IsWindowSuppressed(entry, ctx) && (entry.window->GetFlags() & FUCK::WindowFlags::kCloseOnEsc)) {
+					entry.window->SetOpen(false);
 					handled = true;
 				}
 			}
+			--_windowIterDepth;
 
 			// B. Close Main Menu
-			if (!handled && _isOpen) {
+			if (!handled && _isOpen.load(std::memory_order_acquire)) {
 				Close();
 				handled = true;
 			}
@@ -550,15 +795,18 @@ bool FUCKMan::ProcessAsyncInput(const RE::InputEvent* const* a_event)
 
 	if (!consumed) {
 		// Window input (skip suppressed windows).
-		for (auto* win : _windows) {
-			if (!IsWindowSuppressed(win) && win->OnAsyncInput(a_event)) {
+		++_windowIterDepth;
+		for (const auto& entry : _windows) {
+			if (!IsWindowSuppressed(entry, ctx) && entry.window->OnAsyncInput(a_event)) {
 				consumed = true;
 				break;
 			}
 		}
+		--_windowIterDepth;
 	}
 
-	UpdateGameState();
+	CompactRemovedWindows();
+	UpdateGameState(&ctx);
 
 	return consumed;
 }
@@ -620,9 +868,9 @@ void FUCKMan::SaveKeybinds()
 	Settings::Core.SaveKeybinds([](CSimpleIniA& ini) { MANAGER(Hotkeys)->SaveHotKeys(ini); });
 }
 
-void FUCKMan::SetVanityBlocked(bool blocked) { _isVanityBlocked = blocked; }
-void FUCKMan::SetManualHardPause(bool paused) { _apiHardPause = paused; }
-void FUCKMan::SetManualSoftPause(bool paused) { _apiSoftPause = paused; }
+void FUCKMan::SetVanityBlocked(bool blocked) { _isVanityBlocked.store(blocked, std::memory_order_relaxed); }
+void FUCKMan::SetManualHardPause(bool paused) { _apiHardPause.store(paused, std::memory_order_relaxed); }
+void FUCKMan::SetManualSoftPause(bool paused) { _apiSoftPause.store(paused, std::memory_order_relaxed); }
 
 namespace
 {
@@ -637,11 +885,26 @@ namespace
 	}
 }
 
-void FUCKMan::SetVanityBlockedBy(const char* plugin, bool blocked) { SetAsk(_apiVanityBlockers, plugin, blocked); }
-void FUCKMan::SetHardPauseBy(const char* plugin, bool paused) { SetAsk(_apiHardPausers, plugin, paused); }
-void FUCKMan::SetSoftPauseBy(const char* plugin, bool paused) { SetAsk(_apiSoftPausers, plugin, paused); }
-void FUCKMan::SetForceCursor(bool force) { _forceCursor = force; }
-void FUCKMan::SuspendRendering(bool suspend) { _suspendRendering = suspend; }
+void FUCKMan::SetVanityBlockedBy(const char* plugin, bool blocked)
+{
+	std::lock_guard lock(_apiOverrideLock);
+	SetAsk(_apiVanityBlockers, plugin, blocked);
+	_hasApiOverrides.store(!_apiVanityBlockers.empty() || !_apiHardPausers.empty() || !_apiSoftPausers.empty(), std::memory_order_release);
+}
+void FUCKMan::SetHardPauseBy(const char* plugin, bool paused)
+{
+	std::lock_guard lock(_apiOverrideLock);
+	SetAsk(_apiHardPausers, plugin, paused);
+	_hasApiOverrides.store(!_apiVanityBlockers.empty() || !_apiHardPausers.empty() || !_apiSoftPausers.empty(), std::memory_order_release);
+}
+void FUCKMan::SetSoftPauseBy(const char* plugin, bool paused)
+{
+	std::lock_guard lock(_apiOverrideLock);
+	SetAsk(_apiSoftPausers, plugin, paused);
+	_hasApiOverrides.store(!_apiVanityBlockers.empty() || !_apiHardPausers.empty() || !_apiSoftPausers.empty(), std::memory_order_release);
+}
+void FUCKMan::SetForceCursor(bool force) { _forceCursor.store(force, std::memory_order_relaxed); }
+void FUCKMan::SuspendRendering(bool suspend) { _suspendRendering.store(suspend, std::memory_order_relaxed); }
 
 void FUCKMan::SetCurrentFont(const std::string& a_font)
 {
@@ -655,16 +918,16 @@ void FUCKMan::SetCurrentFont(const std::string& a_font)
 
 bool FUCKMan::ShouldRender() const
 {
-	if (_suspendRendering)
+	if (_suspendRendering.load(std::memory_order_relaxed))
 		return false;
 
 	// Keep rendering if the main menu is open.
-	if (_isOpen)
+	if (_isOpen.load(std::memory_order_acquire))
 		return true;
 
 	// Keep render loop active for open windows to maintain ImGui context across load screens.
-	for (const auto* win : _windows) {
-		if (win->IsOpen())
+	for (const auto& entry : _windows) {
+		if (!entry.removed && entry.window && entry.window->IsOpen())
 			return true;
 	}
 
@@ -673,14 +936,14 @@ bool FUCKMan::ShouldRender() const
 
 bool FUCKMan::ShouldRenderExclusive() const
 {
-	if (_suspendRendering)
+	if (_suspendRendering.load(std::memory_order_relaxed))
 		return false;
 
-	if (_isOpen)
+	if (_isOpen.load(std::memory_order_acquire))
 		return true;
 
-	for (const auto* win : _windows) {
-		if (win->IsOpen() && !(win->GetFlags() & FUCK::WindowFlags::kPassInputToGame))
+	for (const auto& entry : _windows) {
+		if (!entry.removed && entry.window && entry.window->IsOpen() && !(entry.window->GetFlags() & FUCK::WindowFlags::kPassInputToGame))
 			return true;
 	}
 
@@ -691,14 +954,26 @@ bool FUCKMan::ShouldRenderPassthrough() const
 {
 	// Independent of _isOpen: these live on their own always-on HUD panel in
 	// VR, so they render whether or not the main menu happens to be open too.
-	if (_suspendRendering)
+	if (_suspendRendering.load(std::memory_order_relaxed))
 		return false;
 
-	for (const auto* win : _windows) {
-		if (win->IsOpen() && (win->GetFlags() & FUCK::WindowFlags::kPassInputToGame))
+	for (const auto& entry : _windows) {
+		if (!entry.removed && entry.window && entry.window->IsOpen() && (entry.window->GetFlags() & FUCK::WindowFlags::kPassInputToGame))
 			return true;
 	}
 
+	return false;
+}
+
+bool FUCKMan::IsPluginWindowOpen(const char* pluginName, const char* windowId) const
+{
+	if (!pluginName || !windowId)
+		return false;
+	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+	for (const auto& entry : _windows) {
+		if (!entry.removed && entry.window && entry.pluginName == pluginName && entry.id == windowId)
+			return entry.window->IsOpen();
+	}
 	return false;
 }
 
@@ -709,40 +984,53 @@ bool FUCKMan::IsInputBlocked(bool a_includeCamera) const
 
 bool FUCKMan::IsKeyboardBlocked() const
 {
-	return (ImGui::GetIO().WantTextInput && IsInputBlocked()) || IsBlocked(true, true);
+	const bool wantText = _captureSnapshot.valid.load(std::memory_order_acquire) ?
+	                          _captureSnapshot.wantTextInput.load(std::memory_order_relaxed) :
+	                          (ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput);
+	return (wantText && IsInputBlocked()) || IsBlocked(true, true);
 }
 
-bool FUCKMan::IsBlocked(bool a_includeCamera, bool a_keyboard) const
+bool FUCKMan::IsBlocked(bool a_includeCamera, bool a_keyboard, const FrameUIContext* a_ctx) const
 {
-	if (_isOpen || (a_includeCamera && MANAGER(Camera)->IsBlockingInput()))
+	if (_isOpen.load(std::memory_order_acquire) || (a_includeCamera && MANAGER(Camera)->IsBlockingInput()))
 		return true;
 
-	ImVec2 mouse = ImGui::GetMousePos();
+	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+	if (_windows.empty())
+		return false;
 
-	for (const auto* win : _windows) {
-		if (IsWindowSuppressed(win)) {
+	const FrameUIContext localCtx = a_ctx ? *a_ctx : QueryFrameUIContext();
+
+	ImVec2 mouse{ 0.0f, 0.0f };
+	bool   mouseDownLeft = false;
+	if (_captureSnapshot.valid.load(std::memory_order_acquire)) {
+		mouse         = { _captureSnapshot.mousePosX.load(std::memory_order_relaxed), _captureSnapshot.mousePosY.load(std::memory_order_relaxed) };
+		mouseDownLeft = _captureSnapshot.mouseDownLeft.load(std::memory_order_relaxed);
+	} else if (ImGui::GetCurrentContext()) {
+		mouse         = ImGui::GetMousePos();
+		mouseDownLeft = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+	}
+
+	for (const auto& entry : _windows) {
+		if (IsWindowSuppressed(entry, localCtx)) {
 			continue;
 		}
 
-		const auto flags = win->GetFlags();
+		const auto flags = entry.window->GetFlags();
 		if (a_keyboard && (flags & FUCK::WindowFlags::kPassKeyboardToGame)) {
 			continue;
 		}
 
-		std::string key = std::format("{}|{}", win->PluginName(), win->Id());
-		auto        it  = s_windowStates.find(key);
-		if (it != s_windowStates.end()) {
-			const auto& winState = it->second;
-
+		if (const auto* winState = entry.state) {
 			// Protect active interactions (dragging window or using widgets)
-			if (winState.isFocused && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+			if (winState->isFocused && mouseDownLeft) {
 				return true;
 			}
 
 			// Protect Host Chrome
-			if (winState.chromePos.x != -1.0f) {
-				if (mouse.x >= winState.chromePos.x && mouse.x <= winState.chromePos.x + winState.chromeSize.x &&
-					mouse.y >= winState.chromePos.y && mouse.y <= winState.chromePos.y + winState.chromeSize.y) {
+			if (winState->chromePos.x != -1.0f) {
+				if (mouse.x >= winState->chromePos.x && mouse.x <= winState->chromePos.x + winState->chromeSize.x &&
+					mouse.y >= winState->chromePos.y && mouse.y <= winState->chromePos.y + winState->chromeSize.y) {
 					return true;
 				}
 			}
@@ -758,14 +1046,15 @@ bool FUCKMan::IsBlocked(bool a_includeCamera, bool a_keyboard) const
 
 bool FUCKMan::IsCursorForced() const
 {
-	return _forceCursor;
+	return _forceCursor.load(std::memory_order_relaxed);
 }
 
 bool FUCKMan::HasWindowWithFlag(FUCK::WindowFlags a_flag) const
 {
-	for (const auto* win : _windows) {
+	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+	for (const auto& entry : _windows) {
 		// Deliberately skips IsWindowSuppressed. Used internally to check intended window behaviors.
-		if (win->IsOpen() && (win->GetFlags() & a_flag)) {
+		if (!entry.removed && entry.window && entry.window->IsOpen() && (entry.window->GetFlags() & a_flag)) {
 			return true;
 		}
 	}
@@ -778,22 +1067,24 @@ bool FUCKMan::HasWindowWithFlag(FUCK::WindowFlags a_flag) const
 
 void FUCKMan::Open()
 {
-	if (_isOpen)
+	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+	if (_isOpen.load(std::memory_order_acquire))
 		return;
 
 	if (auto* tool = _requestedTool.exchange(nullptr))
 		_activeTool = _revealedTool = tool;
 
-	_isOpen = true;
+	_isOpen.store(true, std::memory_order_release);
 
 	if (auto ui = RE::UI::GetSingleton())
-		_overConsole = ui->IsMenuOpen(RE::Console::MENU_NAME);
+		_overConsole.store(ui->IsMenuOpen(RE::Console::MENU_NAME), std::memory_order_release);
 
 	_isCollapsed = false;
 
-	_forceCursor = false;
+	_forceCursor.store(false, std::memory_order_relaxed);
 
-	ImGui::ClearNavState();
+	if (ImGui::GetCurrentContext())
+		ImGui::ClearNavState();
 
 	ImGui::Styles::GetSingleton()->OnStyleRefresh();
 
@@ -807,16 +1098,18 @@ void FUCKMan::Open()
 
 void FUCKMan::Close()
 {
+	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
 	FUCK::AbortBinding();
 
-	if (!_isOpen)
+	if (!_isOpen.exchange(false, std::memory_order_acq_rel))
 		return;
-	_isOpen = false;
+
+	ClearEditableInteractions();
 
 	if (_activeTool)
 		_activeTool->OnClose();
 
-	_forceCursor = false;
+	_forceCursor.store(false, std::memory_order_relaxed);
 
 	if (!IsInputBlocked()) {
 		MANAGER(Input)->ClearState();
@@ -824,7 +1117,8 @@ void FUCKMan::Close()
 
 	UpdateGameState();
 
-	ImGui::ClearNavState();
+	if (ImGui::GetCurrentContext())
+		ImGui::ClearNavState();
 	ImGui::PlayAudio(ImGui::Audio::kCancel);
 
 	// Anything still waiting is written now, rather than half a second from now
@@ -833,13 +1127,17 @@ void FUCKMan::Close()
 
 void FUCKMan::Toggle()
 {
-	_isOpen ? Close() : Open();
+	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+	_isOpen.load(std::memory_order_acquire) ? Close() : Open();
 }
 
 bool FUCKMan::OpenTool(const char* a_pluginName, const char* a_toolName)
 {
 	if (!a_pluginName || !a_toolName)
 		return false;
+
+	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+	FlushPendingRegistrations();
 
 	auto it = std::find_if(_tools.begin(), _tools.end(), [&](FUCK::ITool* tool) {
 		return strcmp(tool->PluginName(), a_pluginName) == 0 && strcmp(tool->Name(), a_toolName) == 0;
@@ -930,21 +1228,14 @@ EventResult FUCKMan::ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BST
 
 	if (a_event->opening) {
 		if (a_event->menuName == RE::MainMenu::MENU_NAME) {
+			std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
 			ImGui::ClearFormCaches();
 		}
 
 		// Close automatically behind dominant fullscreen game menus
 		if (std::ranges::find(s_closeOnOpen, a_event->menuName.data()) != s_closeOnOpen.end()) {
-			bool closedSomething = false;
-
-			if (_isOpen && a_event->menuName != RE::Console::MENU_NAME) {
+			if (_isOpen.load(std::memory_order_acquire) && a_event->menuName != RE::Console::MENU_NAME) {
 				Close();
-				closedSomething = true;
-			}
-
-			if (closedSomething) {
-				UpdateGameState();
-				ImGui::ClearNavState();
 			}
 		}
 	}
@@ -998,7 +1289,7 @@ void FUCKMan::PushContentScale(const LayoutMetrics& a_m, bool a_ignoreUserScale)
 	float targetFontSize = ImGui::GetStyle().FontSizeBase * _activeScale * a_m.uiScale;
 	ImGui::PushFont(nullptr, targetFontSize);
 
-	auto styleUser = ImGui::Styles::GetSingleton()->user;
+	const auto& styleUser = ImGui::Styles::GetSingleton()->user;
 
 	float spaceX = styleUser.itemSpacing.x * a_m.uiScale * _activeScale;
 	float spaceY = 4.0f * a_m.uiScale * _activeScale;  // the Y setting spaces rows instead (AddRowSpacing), as in Styles::RefreshStyle
@@ -1039,7 +1330,10 @@ bool FUCKMan::TakeScaleWheel(float a_wheel)
 
 bool FUCKMan::TakeScaleKey(KEY a_key)
 {
-	if (!_isOpen || ImGui::GetIO().WantTextInput || !Input::Manager::GetSingleton()->IsModifierPressed(FUCK::Modifier::kCtrl))
+	const bool wantText = _captureSnapshot.valid.load(std::memory_order_acquire) ?
+	                          _captureSnapshot.wantTextInput.load(std::memory_order_relaxed) :
+	                          (ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput);
+	if (!_isOpen.load(std::memory_order_acquire) || wantText || !Input::Manager::GetSingleton()->IsModifierPressed(FUCK::Modifier::kCtrl))
 		return false;
 
 	switch (a_key) {
@@ -1096,38 +1390,34 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 		FUCKMan* manager;
 		~FlushWhenHidden()
 		{
-			if (!manager->ShouldRender())
+			if (manager->_workspaceDirty && !manager->ShouldRender())
 				manager->FlushWorkspace(true);
 		}
 	} flushWhenHidden{ this };
 
 	if (auto ui = RE::UI::GetSingleton(); ui && ui->closingAllMenus) {
-		if (_isOpen) {
+		if (_isOpen.load(std::memory_order_acquire)) {
 			Close();
-			ImGui::ClearNavState();
 		}
 		return;
 	}
 
+	const FrameUIContext ctx = QueryFrameUIContext();
+
 	// The game's HUD state, for kHideWithHUD windows
 	RefreshGameHUDState();
 
-	UpdateGameState();
+	UpdateGameState(&ctx);
 
 	// Before any window is drawn, so it decides who gets the mouse this frame
-	if (_isOpen)
+	if (_isOpen.load(std::memory_order_acquire))
 		ClaimEditHandleHover();
 
 	// If the user hides menus via 'tm', the Skyrim Scaleform cursor becomes invisible.
 	// We force ImGui to draw its own cursor so KBM users aren't clicking blind. Flatrim only.
-	bool menusHidden = false;
-	if (!REL::Module::IsVR()) {
-		if (auto ui = RE::UI::GetSingleton()) {
-			menusHidden = !ui->IsShowingMenus();
-		}
-	}
+	const bool menusHidden = ctx.menusHidden;
 
-	if (menusHidden && IsInputBlocked() && Input::Manager::GetSingleton()->IsInputKBM()) {
+	if (menusHidden && IsBlocked(true, false, &ctx) && Input::Manager::GetSingleton()->IsInputKBM()) {
 		ImGui::GetIO().MouseDrawCursor = true;
 	} else {
 		ImGui::GetIO().MouseDrawCursor = false;
@@ -1142,28 +1432,29 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 		ImGui::GetStyle().MouseCursorScale = cursorPlaces ? input->GetCursorScale() : 1.0f;
 	}
 
-	// Global mouse click detection for auto-closing flyout windows
-	bool        isAnyMouseDown    = MANAGER(Input)->IsInputDown(Input::Keymap::kMBBase) || MANAGER(Input)->IsInputDown(Input::Keymap::kMBBase + 1);
-	static bool s_wasAnyMouseDown = false;
-	bool        globalMouseClick  = isAnyMouseDown && !s_wasAnyMouseDown;
-	s_wasAnyMouseDown             = isAnyMouseDown;
+	// Global mouse click detection for auto-closing flyout windows (tracked per pass so VR dual-pass sees the click)
+	const bool        isAnyMouseDown = MANAGER(Input)->IsInputDown(Input::Keymap::kMBBase) || MANAGER(Input)->IsInputDown(Input::Keymap::kMBBase + 1);
+	static bool       s_wasAnyMouseDown[2] = { false, false };
+	const std::size_t passIdx              = a_passthroughOnly ? 1 : 0;
+	const bool        globalMouseClick     = isAnyMouseDown && !s_wasAnyMouseDown[passIdx];
+	s_wasAnyMouseDown[passIdx]             = isAnyMouseDown;
 
 	const LayoutMetrics m = CalcLayoutMetrics();
 
 	// Belongs on the exclusive-focus panel only.
 	if (!a_passthroughOnly && (_activeTool || ShouldRender()))
-		DrawOverlays(m, menusHidden);
+		DrawOverlays(m, ctx);
 
-	DrawPluginWindows(m, a_passthroughOnly, globalMouseClick);
+	DrawPluginWindows(m, ctx, a_passthroughOnly, globalMouseClick);
 
-	if (a_passthroughOnly || !_isOpen)
+	if (a_passthroughOnly || !_isOpen.load(std::memory_order_acquire))
 		return;
 
 	DrawMainWindow(m);
 }
 
 // Fullscreen transparent layer for every tool's and window's RenderOverlay()
-void FUCKMan::DrawOverlays(const LayoutMetrics& a_m, bool a_menusHidden)
+void FUCKMan::DrawOverlays(const LayoutMetrics& a_m, const FrameUIContext& a_ctx)
 {
 	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->Pos);
 	ImGui::SetNextWindowSize(ImGui::GetMainViewport()->Size);
@@ -1179,27 +1470,31 @@ void FUCKMan::DrawOverlays(const LayoutMetrics& a_m, bool a_menusHidden)
 	if (ImGui::Begin("##ToolOverlayLayer", nullptr, flags)) {
 		PushContentScale(a_m);
 
-		if (_activeTool && !a_menusHidden) {
-			_currentRenderingPlugin = _activeTool->PluginName();
-			_activeTool->RenderOverlay();
-		}
+		if (!a_ctx.menusHidden) {
+			if (_activeTool) {
+				_currentRenderingPlugin = _activeTool->PluginName();
+				_activeTool->RenderOverlay();
+			}
 
-		for (auto* tool : _tools) {
-			if (tool != _activeTool && !a_menusHidden) {
-				_currentRenderingPlugin = tool->PluginName();
-				tool->RenderOverlay();
+			for (auto* tool : _tools) {
+				if (tool != _activeTool) {
+					_currentRenderingPlugin = tool->PluginName();
+					tool->RenderOverlay();
+				}
 			}
 		}
 
-		for (auto* win : _windows) {
+		++_windowIterDepth;
+		for (const auto& entry : _windows) {
 			// Skip overlays for suppressed windows.
-			if (!IsWindowSuppressed(win)) {
-				_currentRenderingPlugin = win->PluginName();
-				win->RenderOverlay();
+			if (!IsWindowSuppressed(entry, a_ctx)) {
+				_currentRenderingPlugin = entry.pluginName.c_str();
+				entry.window->RenderOverlay();
 			}
 		}
+		--_windowIterDepth;
 
-		_currentRenderingPlugin.clear();
+		_currentRenderingPlugin = "";
 
 		PopContentScale();
 	}
@@ -1267,20 +1562,20 @@ void FUCKMan::DrawMainWindow(const LayoutMetrics& a_m)
 	if (visible) {
 		ImGui::ExtendWindowPastBorder();
 
+		_cfg.windowPos = ImGui::GetWindowPos();
 		if (!_isCollapsed) {
-			_cfg.windowPos  = ImGui::GetWindowPos();
 			_cfg.windowSize = ImGui::GetWindowSize();
+		}
 
-			// Auto-save settings on move/resize end
-			if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-				// Past a pixel, as ImGui's own rounding of a default window isn't the user moving it
-				const auto moved = [](const ImVec2& a, const ImVec2& b) { return std::abs(a.x - b.x) > 1.0f || std::abs(a.y - b.y) > 1.0f; };
-				if (moved(_cfg.windowPos, _lastSavedPos) || moved(_cfg.windowSize, _lastSavedSize)) {
-					_lastSavedPos    = _cfg.windowPos;
-					_lastSavedSize   = _cfg.windowSize;
-					_windowIsDefault = false;
-					SaveWorkspace();
-				}
+		// Auto-save settings on move/resize end (including dragging while collapsed)
+		if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+			// Past a pixel, as ImGui's own rounding of a default window isn't the user moving it
+			const auto moved = [](const ImVec2& a, const ImVec2& b) { return std::abs(a.x - b.x) > 1.0f || std::abs(a.y - b.y) > 1.0f; };
+			if (moved(_cfg.windowPos, _lastSavedPos) || (!_isCollapsed && moved(_cfg.windowSize, _lastSavedSize))) {
+				_lastSavedPos    = _cfg.windowPos;
+				_lastSavedSize   = _cfg.windowSize;
+				_windowIsDefault = false;
+				SaveWorkspace();
 			}
 		}
 
@@ -1397,10 +1692,13 @@ void FUCKMan::DrawMainWindow(const LayoutMetrics& a_m)
 				contentPane = FUCK::BeginNavPane();
 				{
 					PushContentScale(a_m);
-					if (_activeTool)
+					if (_activeTool) {
+						_currentRenderingPlugin = _activeTool->PluginName();
 						_activeTool->Draw();
-					else
+						_currentRenderingPlugin = "";
+					} else {
 						ImGui::CenteredText("$FUCK_NoToolSelected"_T, true);
+					}
 
 					PopContentScale();
 				}

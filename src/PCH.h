@@ -127,12 +127,11 @@ namespace stl
 		p.ready();
 
 		auto& trampoline = SKSE::GetTrampoline();
-		trampoline.write_branch<5>(a_src, T::thunk);
-
-		auto alloc = trampoline.allocate(p.getSize());
+		auto  alloc      = trampoline.allocate(p.getSize());
 		std::memcpy(alloc, p.getCode(), p.getSize());
 
 		T::func = reinterpret_cast<std::uintptr_t>(alloc);
+		trampoline.write_branch<5>(a_src, T::thunk);
 	}
 }
 

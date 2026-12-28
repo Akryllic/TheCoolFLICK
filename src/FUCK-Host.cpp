@@ -1,3 +1,4 @@
+#include "FUCK-Ass.h"
 #include "FUCK-Host.h"
 #include "FUCK-Man.h"
 
@@ -210,6 +211,17 @@ namespace FUCK::Host
 	}
 	static void GetStyleColorVec4_Impl(ImGuiCol idx, float* r, float* g, float* b, float* a)
 	{
+		if (idx < 0 || idx >= ImGuiCol_COUNT) {
+			if (r)
+				*r = 0.0f;
+			if (g)
+				*g = 0.0f;
+			if (b)
+				*b = 0.0f;
+			if (a)
+				*a = 0.0f;
+			return;
+		}
 		const auto& col = ImGui::GetStyle().Colors[idx];
 		if (r)
 			*r = col.x;
@@ -453,6 +465,8 @@ namespace FUCK::Host
 	}
 	static void* LoadImage_Impl(const char* path, bool resize)
 	{
+		if (!path || !*path)
+			return nullptr;
 		auto* tex = new ImGui::Texture(SKSE::stl::utf8_to_utf16(path).value_or(L""));
 		if (tex->Load(resize)) {
 			// The pixels are only needed to make the texture
@@ -511,6 +525,7 @@ namespace FUCK::Host
 	// Images let go of, kept until the frame's drawn (ReleaseLetGoImages). ImGui only draws at the frame's end, from the view each
 	// image gave it, so a plugin that drew an image and let it go in the same frame had freed what ImGui then drew from
 	static std::mutex                                   g_letGoLock;
+	static std::atomic<bool>                            g_hasLetGo{ false };
 	static std::vector<std::shared_ptr<ImGui::Texture>> g_letGo;
 
 	static void ReleaseImage_Impl(void* tex)
@@ -532,14 +547,18 @@ namespace FUCK::Host
 
 		std::scoped_lock lock(g_letGoLock);
 		g_letGo.push_back(std::move(texture));
+		g_hasLetGo.store(true, std::memory_order_release);
 	}
 
 	void ReleaseLetGoImages()
 	{
+		if (!g_hasLetGo.load(std::memory_order_acquire))
+			return;
 		std::vector<std::shared_ptr<ImGui::Texture>> letGo;
 		{
 			std::scoped_lock lock(g_letGoLock);
 			letGo.swap(g_letGo);
+			g_hasLetGo.store(false, std::memory_order_relaxed);
 		}
 	}
 
@@ -694,8 +713,10 @@ namespace FUCK::Host
 	}
 	static void DrawBackgroundImage_Impl(void* tex, float alpha)
 	{
-		if (auto srv = GetSRV(tex))
-			ImGui::GetBackgroundDrawList()->AddImage(reinterpret_cast<ImTextureID>(srv), { 0, 0 }, ImGui::GetIO().DisplaySize, { 0, 0 }, { 1, 1 }, IM_COL32(255, 255, 255, static_cast<int>(alpha * 255)));
+		if (auto srv = GetSRV(tex)) {
+			const int a = static_cast<int>(std::clamp(alpha, 0.0f, 1.0f) * 255.0f + 0.5f);
+			ImGui::GetBackgroundDrawList()->AddImage(reinterpret_cast<ImTextureID>(srv), { 0, 0 }, ImGui::GetIO().DisplaySize, { 0, 0 }, { 1, 1 }, IM_COL32(255, 255, 255, a));
+		}
 	}
 	static void DrawBackgroundLine_Impl(float x1, float y1, float x2, float y2, unsigned int col, float t) { ImGui::GetBackgroundDrawList()->AddLine({ x1, y1 }, { x2, y2 }, col, t); }
 	static void DrawBackgroundRect_Impl(const ImVec2& min, const ImVec2& max, ImU32 col, float thickness) { ImGui::GetBackgroundDrawList()->AddRect(min, max, col, 0.0f, 0, thickness); }
@@ -831,17 +852,19 @@ namespace FUCK::Host
 	static bool Combo_Impl(const char* label, int* current_item, const char* const* items, int items_count) { return ImGui::ComboStyled(label, current_item, items, items_count); }
 	static bool ComboWithFilter_Impl(const char* label, int* current_item, const char* const* items, int items_count, int popup_max_height)
 	{
-		// Internal conversion from raw C-array to std::vector for ImGui::ComboWithFilter implementation
-		std::vector<std::string> vecItems;
-		vecItems.reserve(items_count);
-		for (int i = 0; i < items_count; ++i) vecItems.emplace_back(items[i]);
+		if (!label || !current_item || items_count < 0 || (items_count > 0 && !items))
+			return false;
+
+		thread_local std::vector<std::string> vecItems;
+		vecItems.resize(static_cast<std::size_t>(items_count));
+		for (int i = 0; i < items_count; ++i)
+			vecItems[static_cast<std::size_t>(i)].assign(items[i] ? items[i] : "");
 
 		auto        favManager = FUCK::FavouritesManager::GetSingleton();
 		std::string favToggled;
 
-		std::string pluginName = FUCKMan::GetSingleton()->GetCurrentRenderingPlugin();
-		if (pluginName.empty())
-			pluginName = "FUCK";
+		const char* rawPlugin = FUCKMan::GetSingleton()->GetCurrentRenderingPlugin();
+		std::string pluginName = (rawPlugin && *rawPlugin) ? rawPlugin : "FUCK";
 
 		const auto& favourites = favManager->GetFavourites(pluginName, label);
 
@@ -857,6 +880,8 @@ namespace FUCK::Host
 
 	static bool ComboFormStr_Impl(const char* label, char* buf, size_t buf_size, std::uint8_t t)
 	{
+		if (!buf || buf_size == 0)
+			return false;
 		std::string edid(buf);
 		if (ImGui::ComboFormStr(label, &edid, static_cast<RE::FormType>(t))) {
 			strncpy_s(buf, buf_size, edid.c_str(), _TRUNCATE);
@@ -967,6 +992,12 @@ namespace FUCK::Host
 	static void PopItemWidth_Impl() { ImGui::PopItemWidth(); }
 	// Whether each open tooltip wraps at its picture, so its end can undo it
 	static std::vector<bool> g_tooltipWraps;
+
+	void ResetPerFrameState()
+	{
+		g_tooltipWraps.clear();
+		s_contentChild = nullptr;
+	}
 
 	static bool BeginTooltip_Impl()
 	{
@@ -1157,9 +1188,13 @@ namespace FUCK::Host
 	// ==================================================
 	static bool ComboWithKeyBadges_Impl(const char* label, int* current_item, const char* const* items, int items_count, int popup_max_height, const std::uint32_t* badgeKeys, int* hovered)
 	{
-		std::vector<std::string> vecItems;
-		vecItems.reserve(items_count);
-		for (int i = 0; i < items_count; ++i) vecItems.emplace_back(items[i]);
+		if (!label || !current_item || items_count < 0 || (items_count > 0 && !items))
+			return false;
+
+		thread_local std::vector<std::string> vecItems;
+		vecItems.resize(static_cast<std::size_t>(items_count));
+		for (int i = 0; i < items_count; ++i)
+			vecItems[static_cast<std::size_t>(i)].assign(items[i] ? items[i] : "");
 
 		std::span<const std::uint32_t> badges;
 		if (badgeKeys && items_count > 0)
@@ -1216,24 +1251,25 @@ namespace FUCK::Host
 	{
 		using enum FUCK::InputCaptureState;
 
-		if (!ImGui::Renderer::initialized.load()) {
+		if (!ImGui::Renderer::initialized.load(std::memory_order_acquire)) {
 			return static_cast<int>(kNone);
 		}
 
-		const auto  manager = FUCKMan::GetSingleton();
-		const auto& io      = ImGui::GetIO();
+		const auto manager = FUCKMan::GetSingleton();
+
+		bool wantKbd = false, wantMouse = false, wantText = false;
+		manager->GetCachedImGuiCapture(wantKbd, wantMouse, wantText);
 
 		auto state = kNone;
 		if (manager->IsOpen())
 			state |= kMenu;
-		// The console keeps the game's input even then, as FUCK's input hook lets it through, unless the menu was opened over it
 		if (manager->IsInputBlocked() && !Input::Manager::ConsoleHasInput())
 			state |= kGameInput;
-		if (io.WantCaptureKeyboard)
+		if (wantKbd)
 			state |= kKeyboard;
-		if (io.WantCaptureMouse)
+		if (wantMouse)
 			state |= kMouse;
-		if (io.WantTextInput)
+		if (wantText)
 			state |= kTextInput;
 		return static_cast<int>(state);
 	}
@@ -1320,10 +1356,14 @@ namespace FUCK::Host
 		case T::kWidgetBorderActive:  style = U::kWidgetBorderActive; break;
 		}
 		const ImVec4 col = ImGui::GetUserStyleColorVec4(style);
-		*r = col.x;
-		*g = col.y;
-		*b = col.z;
-		*a = col.w;
+		if (r)
+			*r = col.x;
+		if (g)
+			*g = col.y;
+		if (b)
+			*b = col.z;
+		if (a)
+			*a = col.w;
 	}
 
 	static bool ButtonEx_Impl(const char* label, bool selected, float minTextWidth)
@@ -1343,8 +1383,16 @@ namespace FUCK::Host
 		ImGui::BeginChildClearOfCorners(id, ImVec2(w, h), childFlags, windowFlags);
 	}
 
-	static ImGuiID NavPaneFocusKey() { return ImHashStr("##FUCK_NavPaneFocus"); }
-	static ImGuiID NavPaneRequestKey() { return ImHashStr("##FUCK_NavPaneRequest"); }
+	static ImGuiID NavPaneFocusKey()
+	{
+		static const ImGuiID kId = ImHashStr("##FUCK_NavPaneFocus");
+		return kId;
+	}
+	static ImGuiID NavPaneRequestKey()
+	{
+		static const ImGuiID kId = ImHashStr("##FUCK_NavPaneRequest");
+		return kId;
+	}
 
 	static ImGuiID BeginNavPane_Impl()
 	{
@@ -1504,10 +1552,22 @@ namespace FUCK::Host
 	// ==================================================
 	static bool SetCameraStartView_Impl(ICameraClient* client, const CameraStartView* view) { return MANAGER(Camera)->SetStartView(client, view); }
 
-	static bool IsFavourite_Impl(const char* plugin, const char* list, const char* name) { return FUCK::FavouritesManager::GetSingleton()->IsFavourited(plugin, list, name); }
-	static void SetFavourite_Impl(const char* plugin, const char* list, const char* name, bool favourite) { FUCK::FavouritesManager::GetSingleton()->SetFavourite(plugin, list, name, favourite); }
+	static bool IsFavourite_Impl(const char* plugin, const char* list, const char* name)
+	{
+		if (!plugin || !list || !name)
+			return false;
+		return FUCK::FavouritesManager::GetSingleton()->IsFavourited(plugin, list, name);
+	}
+	static void SetFavourite_Impl(const char* plugin, const char* list, const char* name, bool favourite)
+	{
+		if (!plugin || !list || !name)
+			return;
+		FUCK::FavouritesManager::GetSingleton()->SetFavourite(plugin, list, name, favourite);
+	}
 	static void ForEachFavourite_Impl(const char* plugin, const char* list, void (*callback)(const char*, void*), void* userdata)
 	{
+		if (!plugin || !list || !callback)
+			return;
 		for (const auto& name : FUCK::FavouritesManager::GetSingleton()->GetFavourites(plugin, list))
 			callback(name.c_str(), userdata);
 	}

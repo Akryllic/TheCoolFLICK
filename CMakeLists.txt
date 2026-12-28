@@ -183,6 +183,7 @@ target_compile_features(
 target_compile_definitions(
 	${PROJECT_NAME}
 	PRIVATE
+		UNICODE
 		_UNICODE
 )
 

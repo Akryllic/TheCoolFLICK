@@ -9,4 +9,7 @@ namespace FUCK::Host
 
 	// Frees the images plugins let go of, once the frame they may have been drawn in is
 	void ReleaseLetGoImages();
+
+	// Resets per-frame host widget stacks (e.g. unclosed tooltip wrap entries)
+	void ResetPerFrameState();
 }

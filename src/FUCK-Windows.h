@@ -64,8 +64,8 @@ struct WindowState
 
 	bool IsLayoutModified() const { return hasLoadedPos || std::abs(scale - 1.0f) > 0.001f || std::abs(rotation) > 0.001f; }
 };
-// Maps using "PluginName|WindowId". Shared by FUCK-Man, FUCK-Windows and FUCK-Workspace
-inline StringMap<WindowState> s_windowStates;
+// Maps using "PluginName|WindowId". Segmented map keeps WindowState* stable across inserts.
+inline StableStringMap<WindowState> s_windowStates;
 
 // kEditable windows, sizes at 1080p
 inline constexpr float kEditMargin   = 12.0f;  // room past the outline for the corner handles
@@ -79,3 +79,9 @@ void ClampWindowToScreen(ImVec2& pos, const ImVec2& size);
 
 // Before any window is drawn, gives the mouse to an edited window whose handle it's over
 void ClaimEditHandleHover();
+
+// Clears in-flight editable drag, resize, rotate, and pin state when the main menu closes
+void ClearEditableInteractions();
+
+// Removes cached fade-out state when a window is unregistered
+void EraseWindowFadeState(const std::string& a_key);

@@ -80,22 +80,76 @@ struct ClosingWindow
 		std::vector<ImU32>  colours;
 		std::vector<ImVec2> places;
 		std::vector<ImVec4> clips;
+
+		Copy() = default;
+		Copy(ImDrawList* a_list) : list(a_list) {}
+		~Copy()
+		{
+			if (list)
+				IM_DELETE(list);
+		}
+		Copy(const Copy&)            = delete;
+		Copy& operator=(const Copy&) = delete;
+		Copy(Copy&& a_other) noexcept :
+			list(std::exchange(a_other.list, nullptr)),
+			colours(std::move(a_other.colours)),
+			places(std::move(a_other.places)),
+			clips(std::move(a_other.clips))
+		{}
+		Copy& operator=(Copy&& a_other) noexcept
+		{
+			if (this != &a_other) {
+				if (list)
+					IM_DELETE(list);
+				list    = std::exchange(a_other.list, nullptr);
+				colours = std::move(a_other.colours);
+				places  = std::move(a_other.places);
+				clips   = std::move(a_other.clips);
+			}
+			return *this;
+		}
 	};
 	std::vector<Copy> copies;
 	double            closedAt = 0.0;
 	double            seconds  = 0.0;
-	ImVec2            away{};  // where it goes by the end, from where it was: back to where it first showed
+	ImVec2            away{};
 };
 
-static StringMap<bool>          s_fadeOpen;  // each kFadeIn window's open state as last seen, to catch it closing
-static StringMap<ClosingWindow> s_closing;
+struct ContextFadeState
+{
+	StringMap<bool>          fadeOpen;
+	StringMap<ClosingWindow> closing;
+};
+
+static Map<ImGuiContext*, ContextFadeState> s_contextFades;
+
+void EraseWindowFadeState(const std::string& a_key)
+{
+	for (auto& [ctx, state] : s_contextFades) {
+		state.fadeOpen.erase(a_key);
+		state.closing.erase(a_key);
+	}
+}
+
+void ClearEditableInteractions()
+{
+	for (auto& [key, state] : s_windowStates) {
+		state.dragging        = false;
+		state.resize.corner   = -1;
+		state.resize.hovered  = false;
+		state.rotate.active   = false;
+		state.rotate.hovered  = false;
+		state.pinCorner       = -1;
+		state.pinFrames       = 0;
+		state.handles         = {};
+	}
+}
 
 static void CopyWindowDrawing(ImGuiWindow* a_window, int a_frame, std::vector<ClosingWindow::Copy>& a_copies)
 {
 	if (!a_window || !a_window->DrawList || a_window->LastFrameActive != a_frame || a_window->DrawList->CmdBuffer.empty())
 		return;
 
-	// Its write position at the end, as ImGui checks a list added to the frame's was written through
 	ImDrawList* list     = a_window->DrawList->CloneOutput();
 	list->_VtxWritePtr   = list->VtxBuffer.Data + list->VtxBuffer.Size;
 	list->_IdxWritePtr   = list->IdxBuffer.Data + list->IdxBuffer.Size;
@@ -106,7 +160,7 @@ static void CopyWindowDrawing(ImGuiWindow* a_window, int a_frame, std::vector<Cl
 			cmd.ElemCount    = 0;
 		}
 	}
-	ClosingWindow::Copy copy{ list, {}, {}, {} };
+	ClosingWindow::Copy copy(list);
 	copy.colours.reserve(list->VtxBuffer.Size);
 	copy.places.reserve(list->VtxBuffer.Size);
 	for (const auto& vtx : list->VtxBuffer) {
@@ -121,63 +175,95 @@ static void CopyWindowDrawing(ImGuiWindow* a_window, int a_frame, std::vector<Cl
 		CopyWindowDrawing(child, a_frame, a_copies);
 }
 
-static void FreeCopies(ClosingWindow& a_closing)
+bool FUCKMan::HasClosingWindows() const
 {
-	for (auto& copy : a_closing.copies)
-		IM_DELETE(copy.list);
-	a_closing.copies.clear();
+	auto* ctx = ImGui::GetCurrentContext();
+	if (!ctx)
+		return false;
+	if (auto it = s_contextFades.find(ctx); it != s_contextFades.end() && !it->second.closing.empty())
+		return true;
+	for (const auto& entry : _windows) {
+		if (entry.removed || !entry.window)
+			continue;
+		if (FadeSeconds(entry.window->GetFlags()) > 0.0 && entry.state && entry.state->wasOpen && !entry.window->IsOpen())
+			return true;
+	}
+	return false;
+}
+
+void FUCKMan::SyncClosedWindows()
+{
+	if (!_anyWindowWasOpen.load(std::memory_order_acquire))
+		return;
+
+	bool anyOpen = false;
+	++_windowIterDepth;
+	for (const auto& entry : _windows) {
+		if (entry.removed || !entry.window || !entry.state)
+			continue;
+		const bool open = entry.window->IsOpen();
+		if (open) {
+			anyOpen = true;
+		} else if (entry.state->wasOpen) {
+			entry.state->wasOpen = false;
+			DispatchWindowEvent(entry.pluginName.c_str(), entry.id.c_str(), false);
+		}
+	}
+	--_windowIterDepth;
+	CompactRemovedWindows();
+	_anyWindowWasOpen.store(anyOpen, std::memory_order_release);
 }
 
 void FUCKMan::DrawClosingWindows(ImDrawData* a_drawData)
 {
-	const double now   = ImGui::GetTime();
-	const int    frame = ImGui::GetFrameCount();
+	auto* ctx = ImGui::GetCurrentContext();
+	if (!ctx)
+		return;
 
-	for (auto* win : _windows) {
-		const double seconds = FadeSeconds(win->GetFlags());
+	auto&        fadeState = s_contextFades[ctx];
+	const double now       = ImGui::GetTime();
+	const int    frame     = ImGui::GetFrameCount();
+
+	for (const auto& entry : _windows) {
+		if (entry.removed || !entry.window)
+			continue;
+		const double seconds = FadeSeconds(entry.window->GetFlags());
 		if (seconds <= 0.0)
 			continue;
-		const std::string key  = std::format("{}|{}", win->PluginName(), win->Id());
-		const bool        open = win->IsOpen();
-		bool&             was  = s_fadeOpen[key];
+		const bool open = entry.window->IsOpen();
+		auto       fit  = fadeState.fadeOpen.find(entry.key);
+		const bool was  = fit != fadeState.fadeOpen.end() && fit->second;
 
-		// Back open, so its own drawing takes over
 		if (open) {
-			if (auto it = s_closing.find(key); it != s_closing.end()) {
-				FreeCopies(it->second);
-				s_closing.erase(it);
-			}
+			fadeState.fadeOpen[entry.key] = true;
+			fadeState.closing.erase(entry.key);
 		} else if (was) {
-			// Only what it drew last frame, so not if it was hidden then, e.g. by 'tm'
-			// The snapshot is last frame's drawing, so its first step out is already one frame along
+			fadeState.fadeOpen[entry.key] = false;
 			ClosingWindow closing{ {}, now - ImGui::GetIO().DeltaTime, seconds, {} };
-			ImGuiWindow*  window = ImGui::FindWindowByName(std::format("###{}", key).c_str());
+			ImGuiWindow*  window = ImGui::FindWindowByName(entry.fadeName.c_str());
 			CopyWindowDrawing(window, frame - 1, closing.copies);
-			if (const auto state = s_windowStates.find(key); window && state != s_windowStates.end() && state->second.shownAtSet)
-				closing.away = state->second.shownAt - window->Pos;
-			if (auto it = s_closing.find(key); it != s_closing.end())
-				FreeCopies(it->second);
-			s_closing[key] = std::move(closing);
+			if (!closing.copies.empty()) {
+				if (window && entry.state && entry.state->shownAtSet)
+					closing.away = entry.state->shownAt - window->Pos;
+				fadeState.closing[entry.key] = std::move(closing);
+			}
 		}
-		was = open;
 	}
 
-	for (auto it = s_closing.begin(); it != s_closing.end();) {
+	for (auto it = fadeState.closing.begin(); it != fadeState.closing.end();) {
 		auto&       closing = it->second;
 		const float alpha   = 1.0f - static_cast<float>((now - closing.closedAt) / closing.seconds);
 		if (alpha <= 0.0f || !a_drawData) {
-			FreeCopies(closing);
-			it = s_closing.erase(it);
+			it = fadeState.closing.erase(it);
 			continue;
 		}
-		// Text and frames draw from the font atlas, whose texture ImGui replaces and frees when it grows. A copy made before then
-		// points at the old one, so the fade ends there
 		auto* atlas = ImGui::GetIO().Fonts->TexData;
 		if (std::ranges::any_of(closing.copies, [atlas](const ClosingWindow::Copy& a_copy) {
-				return std::ranges::any_of(a_copy.list->CmdBuffer, [atlas](const ImDrawCmd& a_cmd) { return a_cmd.ElemCount && a_cmd.TexRef._TexData && a_cmd.TexRef._TexData != atlas; });
+				return !a_copy.list || std::ranges::any_of(a_copy.list->CmdBuffer, [atlas](const ImDrawCmd& a_cmd) {
+					return a_cmd.ElemCount && a_cmd.TexRef._TexData && a_cmd.TexRef._TexData != atlas;
+				});
 			})) {
-			FreeCopies(closing);
-			it = s_closing.erase(it);
+			it = fadeState.closing.erase(it);
 			continue;
 		}
 		const ImVec2 shift = closing.away * (1.0f - alpha);
@@ -190,7 +276,7 @@ void FUCKMan::DrawClosingWindows(ImDrawData* a_drawData)
 				vtx.pos         = copy.places[i] + shift;
 			}
 			for (int i = 0; i < copy.list->CmdBuffer.Size && i < static_cast<int>(copy.clips.size()); ++i) {
-				const ImVec4& clip              = copy.clips[i];
+				const ImVec4& clip               = copy.clips[i];
 				copy.list->CmdBuffer[i].ClipRect = ImVec4(clip.x + shift.x, clip.y + shift.y, clip.z + shift.x, clip.w + shift.y);
 			}
 			a_drawData->AddDrawList(copy.list);
@@ -426,52 +512,58 @@ void FUCKMan::UpdateEditableWindow(WindowState& a_state, const ImVec2& a_pos, co
 // Plugin Windows
 // ==================================================
 
-void FUCKMan::DrawPluginWindows(const LayoutMetrics& a_m, bool a_passthroughOnly, bool a_globalMouseClick)
+void FUCKMan::DrawPluginWindows(const LayoutMetrics& a_m, const FrameUIContext& a_ctx, bool a_passthroughOnly, bool a_globalMouseClick)
 {
 	auto iconArrow   = MANAGER(IconFont)->GetStepperRight();
 	auto chromeArrow = [&](bool pointsDown, float rowH) {
 		return ImGui::CalcArrowIconParams(a_m.iconAspect, pointsDown, rowH, a_m.chromeIconBaseH);
 	};
 
-	for (auto* win : _windows) {
- 
-		// --- Setup & State ---
-		std::string key      = std::format("{}|{}", win->PluginName(), win->Id());
-		auto&       winState = s_windowStates[key];
+	static const ImGuiID kMenuKeysId = ImHashStr("##FUCK_MenuKeys");
+	bool                 inputBlocked = IsBlocked(true, false, &a_ctx);
+	const bool           menuOpen     = _isOpen.load(std::memory_order_acquire);
+	bool                 anyOpen      = false;
 
-		// --- Trigger Event Listeners automatically if state changed! ---
+	++_windowIterDepth;
+	for (auto& entry : _windows) {
+		if (entry.removed || !entry.window || !entry.state)
+			continue;
+
+		FUCK::IWindow* win      = entry.window;
+		WindowState&   winState = *entry.state;
+
 		bool currentOpen = win->IsOpen();
-		bool wasOpen     = winState.wasOpen;
+		if (currentOpen)
+			anyOpen = true;
+
+		bool wasOpen = winState.wasOpen;
 		if (currentOpen != winState.wasOpen) {
 			winState.wasOpen = currentOpen;
 			if (currentOpen) {
 				winState.openedAt   = ImGui::GetTime();
 				winState.shownAtSet = false;
 			}
-			DispatchWindowEvent(win->PluginName(), win->Id(), currentOpen);
+			DispatchWindowEvent(entry.pluginName.c_str(), entry.id.c_str(), currentOpen);
+			if (entry.removed)
+				continue;
 		}
 
 		// Skip rendering if the game state suppresses the window.
-		if (IsWindowSuppressed(win)) {
+		if (IsWindowSuppressed(entry, a_ctx)) {
 			continue;
 		}
 
-		// In VR, kPassInputToGame windows always render on the separate,
-		// always-on HUD pass instead (see ImGui::Renderer::DrawHud) — split
-		// by which pass this call is for. Flat has no separate pass, so they
-		// stay in the single normal draw there (a_passthroughOnly is always
-		// false on flat; see ImGui::Renderer::Draw).
 		bool isPassthroughWindow = (win->GetFlags() & FUCK::WindowFlags::kPassInputToGame) != 0;
 		if (a_passthroughOnly ? !isPassthroughWindow : (isPassthroughWindow && REL::Module::IsVR())) {
 			continue;
 		}
 
-		const char*       title     = win->Title();
+		const char*       rawTitle  = win->Title();
+		const char*       title     = rawTitle ? rawTitle : "";
 		FUCK::WindowFlags userFlags = win->GetFlags();
 
 		ImGuiWindowFlags flags = ImGuiWindowFlags_None;
 
-		// --- Flags Setup ---
 		bool noDecoration    = (userFlags & FUCK::WindowFlags::kNoDecoration);
 		bool ignoreUserScale = (userFlags & FUCK::WindowFlags::kIgnoreUserScale);
 		bool noResize        = (userFlags & FUCK::WindowFlags::kNoResize);
@@ -482,12 +574,11 @@ void FUCKMan::DrawPluginWindows(const LayoutMetrics& a_m, bool a_passthroughOnly
 		bool scalable    = editable && (userFlags & FUCK::WindowFlags::kScalable);
 		bool rotatable   = editable && (userFlags & FUCK::WindowFlags::kRotatable);
 		bool anchorRight = editable && (userFlags & FUCK::WindowFlags::kAnchorRight);
-		bool isEditing   = editable && _isOpen;
+		bool isEditing   = editable && menuOpen;
 
 		winState.anchorRight = anchorRight;
 
-		// A HUD manager's fade, for kHideWithHUD windows. 1 when there's none
-		const float hudAlpha = GetHUDWidgetAlpha(win, userFlags);
+		const float hudAlpha = a_ctx.hasAlphaOverrides ? GetHUDWidgetAlpha(entry.key, userFlags) : 1.0f;
 
 		// While editing, the margin grows the window past the outline so its handles sit over it
 		ImVec2 editMargin = { 0.0f, 0.0f };
@@ -533,7 +624,7 @@ void FUCKMan::DrawPluginWindows(const LayoutMetrics& a_m, bool a_passthroughOnly
 
 		bool poppedInvisibleBg = false;
 		if (userFlags & FUCK::WindowFlags::kNoBackground) {
-			if (!IsInputBlocked()) {
+			if (!inputBlocked) {
 				flags |= ImGuiWindowFlags_NoBackground;
 			} else {
 				// Give kNoBackground windows a 0.1% invisible background so they can be easily dragged.
@@ -639,36 +730,33 @@ void FUCKMan::DrawPluginWindows(const LayoutMetrics& a_m, bool a_passthroughOnly
 		}
 
 		bool isDraggingWindow = winState.isFocused && ImGui::IsMouseDown(ImGuiMouseButton_Left);
-		if ((userFlags & FUCK::WindowFlags::kPassInputToGame) && !IsInputBlocked() && !mouseOverChrome && !isDraggingWindow) {
+		if ((userFlags & FUCK::WindowFlags::kPassInputToGame) && !inputBlocked && !mouseOverChrome && !isDraggingWindow) {
 			flags |= ImGuiWindowFlags_NoInputs;
 		}
 
 		bool open = true;
 
-		// While editing, the margin grows the window past the outline so the corner handles sit over it
 		if (!noDecoration || (userFlags & FUCK::WindowFlags::kNoBackground)) {
-			// Push 0 padding for decorated windows and background-less overlays
 			FUCK::PushStyleVar(ImGuiStyleVar_WindowPadding, editMargin);
 		} else {
-			// Give the theme's padding to frameless windows that still have a solid background panel
 			FUCK::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(a_m.pad.x + editMargin.x, a_m.pad.y + editMargin.y));
 		}
 
-		// Combine the display title with the Host's unique tracking key
-		std::string windowLabel = std::format("{}###{}", title, key);
+		// Rebuild cached window label only when Title() changes
+		if (entry.windowLabel.empty() || entry.cachedTitle != title) {
+			entry.cachedTitle = title;
+			entry.windowLabel = std::format("{}###{}", title, entry.key);
+		}
 
-		// FUCK::BeginWindow() draws the background and border itself when corners are inverted, as ImGui only rounds
-		// them outwards. Whether it does, for the title bar below
 		const bool themedBg = !(userFlags & FUCK::WindowFlags::kNoBackground) && ImGui::UseInvertedCorners() && ImGui::GetStyle().WindowRounding > 0.0f;
 
-		// Use the formatted string instead of raw title
-		const bool visible = FUCK::BeginWindow(windowLabel.c_str(), &open, flags);
-		ImGui::GetCurrentWindow()->StateStorage.SetInt(ImHashStr("##FUCK_MenuKeys"), static_cast<int>(userFlags));
+		const bool visible = FUCK::BeginWindow(entry.windowLabel.c_str(), &open, flags);
+		if (poppedInvisibleBg) {
+			ImGui::PopStyleColor(2);
+		}
+		ImGui::GetCurrentWindow()->StateStorage.SetInt(kMenuKeysId, static_cast<int>(userFlags));
 
 		if (visible) {
-			if (poppedInvisibleBg) {
-				ImGui::PopStyleColor(2);  // Clear WindowBg and Border
-			}
 
 			ImVec2 curPos  = FUCK::GetWindowPos();
 			ImVec2 curSize = FUCK::GetWindowSize();
@@ -878,14 +966,14 @@ void FUCKMan::DrawPluginWindows(const LayoutMetrics& a_m, bool a_passthroughOnly
 						if (!autoResize)
 							ImGui::GetCurrentWindow()->DC.ItemWidth = ImGui::GetContentRegionAvail().x;
 						PushContentScale(a_m, ignoreUserScale);
-						_currentRenderingPlugin = win->PluginName();
+						_currentRenderingPlugin = entry.pluginName.c_str();
 
 						// So SetWindowPos/Size from Draw() apply to the window, not this child
 						FUCK::Host::SetContentChild(ImGui::GetCurrentWindow());
 						win->Draw();
 						FUCK::Host::SetContentChild(nullptr);
 
-						_currentRenderingPlugin.clear();
+						_currentRenderingPlugin = "";
 						PopContentScale();
 					}
 					ImGui::EndChild();
@@ -893,15 +981,14 @@ void FUCKMan::DrawPluginWindows(const LayoutMetrics& a_m, bool a_passthroughOnly
 					FUCK::PopStyleVar();
 				}
 			} else {
-				// --- No Chrome Decoration ---
 				// Rotated content can reach past the window's corners, so don't clip it to the window
 				if (rotatable)
 					ImGui::PushClipRect({ 0.0f, 0.0f }, ImGui::GetIO().DisplaySize, false);
 
 				PushContentScale(a_m, ignoreUserScale);
-				_currentRenderingPlugin = win->PluginName();
+				_currentRenderingPlugin = entry.pluginName.c_str();
 				win->Draw();
-				_currentRenderingPlugin.clear();
+				_currentRenderingPlugin = "";
 				PopContentScale();
 
 				if (rotatable)
@@ -932,13 +1019,17 @@ void FUCKMan::DrawPluginWindows(const LayoutMetrics& a_m, bool a_passthroughOnly
 
 		FUCK::PopStyleVar();
 
-		if (!open) {
+		if (!open && !entry.removed) {
 			win->SetOpen(false);
-			UpdateGameState();
+			UpdateGameState(&a_ctx);
+			inputBlocked = IsBlocked(true, false, &a_ctx);
 
-			if (!IsInputBlocked()) {
+			if (!inputBlocked) {
 				MANAGER(Input)->ClearState();
 			}
 		}
 	}
+	--_windowIterDepth;
+	CompactRemovedWindows();
+	_anyWindowWasOpen.store(anyOpen, std::memory_order_release);
 }

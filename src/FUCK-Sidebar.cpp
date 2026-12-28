@@ -100,19 +100,22 @@ namespace Sidebar
 
 	std::string GetGroupParent(std::string_view a_path)
 	{
-		const auto seps = FindSeparators(a_path);
-		return seps.empty() ? std::string() : std::string(a_path.substr(0, seps.back()));
+		const auto pos = a_path.rfind(kGroupSeparator);
+		return pos == std::string_view::npos ? std::string() : std::string(a_path.substr(0, pos));
 	}
 
 	std::string GetGroupLeaf(std::string_view a_path)
 	{
-		const auto seps = FindSeparators(a_path);
-		return std::string(seps.empty() ? a_path : a_path.substr(seps.back() + kGroupSeparator.size()));
+		const auto pos = a_path.rfind(kGroupSeparator);
+		return std::string(pos == std::string_view::npos ? a_path : a_path.substr(pos + kGroupSeparator.size()));
 	}
 
 	int GetGroupDepth(std::string_view a_path)
 	{
-		return static_cast<int>(FindSeparators(a_path).size());
+		int count = 0;
+		for (std::size_t at = a_path.find(kGroupSeparator); at != std::string_view::npos; at = a_path.find(kGroupSeparator, at + kGroupSeparator.size()))
+			++count;
+		return count;
 	}
 
 	std::vector<std::string> GetGroupPrefixes(std::string_view a_path)
@@ -812,8 +815,9 @@ ImGuiID FUCKMan::DrawSidebar(const SidebarMetrics& a_metrics, float a_height)
 
 			ImGui::PushID(tool);
 
-			bool  isSelected = (_activeTool == tool);
-			auto& over       = GetOverrides(tool);
+			bool isSelected = (_activeTool == tool);
+			auto overIt     = _toolOverrides.find(GetToolKey(tool));
+			bool isFav      = overIt != _toolOverrides.end() && overIt->second.isFavourited;
 
 			// Cache both Screen and Window positions before the Selectable moves the cursor!
 			const auto  startScreenPos = ImGui::GetCursorScreenPos();
@@ -831,7 +835,9 @@ ImGuiID FUCKMan::DrawSidebar(const SidebarMetrics& a_metrics, float a_height)
 
 			// Add Gamepad 'Y' shortcut to favourite tools on the sidebar
 			if ((itemHovered || itemFocused) && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false)) {
+				auto& over        = GetOverrides(tool);
 				over.isFavourited = !over.isFavourited;
+				isFav             = over.isFavourited;
 				OnOverridesChanged();
 			}
 
@@ -846,14 +852,16 @@ ImGuiID FUCKMan::DrawSidebar(const SidebarMetrics& a_metrics, float a_height)
 			if (cut)
 				ImGui::SetTooltipEx(label);
 
-			if (_cfg.showSidebarFavourites && (over.isFavourited || itemHovered)) {
+			if (_cfg.showSidebarFavourites && (isFav || itemHovered)) {
 				// Hit-tested by hand, as the star sits on top of the row's own item
 				const auto star = PlaceStar(startScreenPos.x + rowW, startScreenPos.y);
 				if (star.hovered && ImGui::IsMouseClicked(0)) {
+					auto& over        = GetOverrides(tool);
 					over.isFavourited = !over.isFavourited;
+					isFav             = over.isFavourited;
 					OnOverridesChanged();
 				}
-				ImGui::DrawFavouriteStar(ImGui::GetWindowDrawList(), star, over.isFavourited, regularFont);
+				ImGui::DrawFavouriteStar(ImGui::GetWindowDrawList(), star, isFav, regularFont);
 			}
 
 			ImGui::PopFont();

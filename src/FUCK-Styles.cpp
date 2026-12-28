@@ -10,15 +10,26 @@ void ThemeEditorWindow::SetOpen(bool a_open)
 
 	_isOpen = a_open;
 
-	// Revert to saved style on close if we didn't save
+	// Revert to saved style on close if we didn't save.
+	// Deferred to the render thread so closing via Escape on the input thread never mutates Styles off-thread.
 	if (!_isOpen) {
-		auto style = ImGui::Styles::GetSingleton();
-		if (!style->GetCurrentPresetName().empty()) {
-			// Passing false prevents it from re-saving the "Last Preset" string to the main config
-			style->LoadPreset(style->GetCurrentPresetName(), false);
-		} else {
-			style->ResetToDefaults(false);
-		}
+		_pendingRevert.store(true, std::memory_order_release);
+	} else {
+		_pendingRevert.store(false, std::memory_order_relaxed);
+	}
+}
+
+void ThemeEditorWindow::ProcessPendingRevert()
+{
+	if (!_pendingRevert.exchange(false, std::memory_order_acq_rel) || _isOpen)
+		return;
+
+	auto style = ImGui::Styles::GetSingleton();
+	if (!style->GetCurrentPresetName().empty()) {
+		// Passing false prevents it from re-saving the "Last Preset" string to the main config
+		style->LoadPreset(style->GetCurrentPresetName(), false);
+	} else {
+		style->ResetToDefaults(false);
 	}
 }
 
@@ -48,7 +59,7 @@ void ThemeEditorWindow::Draw()
 			} else if (display.ends_with(".ini")) {
 				display = display.substr(0, display.length() - 4);
 			}
-			strncpy_s(presetNameBuf, display.c_str(), sizeof(presetNameBuf));
+			strncpy_s(presetNameBuf, display.c_str(), _TRUNCATE);
 		}
 
 		FUCK::InputText("$FUCK_Styles_PresetName"_T, presetNameBuf, 64);

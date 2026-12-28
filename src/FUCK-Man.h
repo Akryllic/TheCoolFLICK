@@ -108,7 +108,7 @@ public:
 	// True when something needs the VR helper's exclusive-focus panel: the
 	// main menu, or any open window that isn't kPassInputToGame.
 	bool ShouldRenderExclusive() const;
-	// True when any kPassInputToGame window is open — these render on their
+	// True when any kPassInputToGame window is open. These render on their
 	// own always-on VR HUD panel, independent of whether the main menu or
 	// other windows are also open (see ShouldRenderExclusive).
 	bool ShouldRenderPassthrough() const;
@@ -117,7 +117,15 @@ public:
 	// skipped since they belong on the exclusive-focus panel instead.
 	void Draw(bool a_passthroughOnly = false);
 	void DrawClosingWindows(ImDrawData* a_drawData);  // kFadeIn windows fading out, after Render()
+	bool HasClosingWindows() const;
+	void SyncClosedWindows();
+	void ProcessPendingThemeRevert() { _themeEditorWindow.ProcessPendingRevert(); }
 	bool ProcessAsyncInput(const RE::InputEvent* const* a_event);
+
+	void SetMainThreadId(std::uint32_t a_id) { _mainThreadId.store(a_id, std::memory_order_relaxed); }
+	void PublishImGuiCaptureState();
+	void GetCachedImGuiCapture(bool& a_kbd, bool& a_mouse, bool& a_text) const;
+	void OnPreLoadGame();
 
 	// --- State Queries ---
 	bool IsInputBlocked(bool a_includeCamera = true) const;
@@ -129,15 +137,19 @@ public:
 	bool IsCursorForced() const;
 	bool IsIgnoringUserScale() const { return _isIgnoringUserScale; }
 	bool HasWindowWithFlag(FUCK::WindowFlags a_flag) const;
-	bool IsOpen() const { return _isOpen; }
+	bool IsOpen() const { return _isOpen.load(std::memory_order_acquire); }
 	// Opened with the console already up, so the menu has the input until it shuts or the console is opened again over it
-	bool IsOverConsole() const { return _isOpen && _overConsole; }
-	bool IsGameHUDHidden() const { return _isGameHUDHidden.load(); }  // the game's own HUD, see RefreshGameHUDState()
+	bool IsOverConsole() const { return _isOpen.load(std::memory_order_acquire) && _overConsole.load(std::memory_order_acquire); }
+	bool IsGameHUDHidden() const
+	{
+		_hudStateRequested.store(true, std::memory_order_relaxed);
+		return _isGameHUDHidden.load(std::memory_order_acquire);
+	}
 
-	// --- HUD widgets (kHideWithHUD), for HUD managers. Safe from any thread ---
-	void EnumerateHUDWidgets(void* a_userdata, void (*a_callback)(const char*, const char*, const char*, void*));
-	void SetWindowAlphaOverride(const char* a_pluginName, const char* a_windowId, float a_alpha);  // < 0 clears it
-	float GetHUDWidgetAlpha(const FUCK::IWindow* a_win, FUCK::WindowFlags a_flags) const;        // the override, or 1
+	// HUD widgets (kHideWithHUD), for HUD managers. Safe from any thread
+	void  EnumerateHUDWidgets(void* a_userdata, void (*a_callback)(const char*, const char*, const char*, void*));
+	void  SetWindowAlphaOverride(const char* a_pluginName, const char* a_windowId, float a_alpha);  // < 0 clears it
+	float GetHUDWidgetAlpha(const std::string& a_key, FUCK::WindowFlags a_flags) const;             // the override, or 1
 
 	// --- Menu Controls ---
 	void Open();
@@ -167,7 +179,7 @@ public:
 	float GetCurrentWindowRotation() const;
 	float GetUserScale() const { return _cfg.userScale; }
 
-	// Ctrl + Scroll over the main window, and Ctrl with + or - while it's open, step the UI scale, and Ctrl + 0 puts it back. Taken
+	// Ctrl + Scroll over the main window, and Ctrl with plus or minus while it's open, step the UI scale, and Ctrl + 0 puts it back. Taken
 	// from the input thread, rather than reaching ImGui as a scroll or a key
 	bool TakeScaleWheel(float a_wheel);
 	bool TakeScaleKey(KEY a_key);
@@ -193,11 +205,15 @@ public:
 	// --- Menu Event Listeners ---
 	void AddMenuListener(void* userdata, void (*callback)(const char*, bool, void*))
 	{
+		if (!callback)
+			return;
+		std::lock_guard lock(_listenerLock);
 		_menuListeners.push_back({ userdata, callback });
 	}
 
 	void RemoveMenuListener(void* userdata)
 	{
+		std::lock_guard lock(_listenerLock);
 		std::erase_if(_menuListeners, [userdata](const MenuListenerEntry& e) {
 			return e.userdata == userdata;
 		});
@@ -205,48 +221,65 @@ public:
 
 	void DispatchMenuEvent(const char* menuName, bool opening)
 	{
-		// Copy so listeners can safely remove themselves during the callback
-		auto listenersCopy = _menuListeners;
+		std::vector<MenuListenerEntry> listenersCopy;
+		{
+			std::lock_guard lock(_listenerLock);
+			if (_menuListeners.empty())
+				return;
+			listenersCopy = _menuListeners;
+		}
 		for (auto& e : listenersCopy) {
 			e.callback(menuName, opening, e.userdata);
 		}
 	}
 
-	// --- Settings Listeners ---
 	using SettingsCallback = void (*)(const char*, const char*, bool, void*);
 
-	void AddSettingsListener(void* userdata, SettingsCallback callback) { _settingsListeners.push_back({ userdata, callback }); }
+	void AddSettingsListener(void* userdata, SettingsCallback callback)
+	{
+		if (!callback)
+			return;
+		std::lock_guard lock(_listenerLock);
+		_settingsListeners.push_back({ userdata, callback });
+	}
 
 	void RemoveSettingsListener(void* userdata)
 	{
+		std::lock_guard lock(_listenerLock);
 		std::erase_if(_settingsListeners, [userdata](const SettingsListenerEntry& e) { return e.userdata == userdata; });
 	}
 
-	// After a plugin's INI or keybinds are saved, by it or another plugin (savedBy, nullptr when unknown)
 	void DispatchSettingsSaved(const char* pluginName, const char* savedBy, bool keybinds)
 	{
-		// Copy so listeners can safely remove themselves during the callback
-		auto listenersCopy = _settingsListeners;
+		std::vector<SettingsListenerEntry> listenersCopy;
+		{
+			std::lock_guard lock(_listenerLock);
+			if (_settingsListeners.empty())
+				return;
+			listenersCopy = _settingsListeners;
+		}
 		for (auto& e : listenersCopy) {
 			e.callback(pluginName, savedBy, keybinds, e.userdata);
 		}
 	}
 
-	// --- Window Event Listeners ---
 	struct WindowListenerEntry
 	{
 		void* userdata;
 		void (*callback)(const char*, const char*, bool, void*);
 	};
-	std::vector<WindowListenerEntry> _windowListeners;
 
 	void AddWindowListener(void* userdata, void (*callback)(const char*, const char*, bool, void*))
 	{
+		if (!callback)
+			return;
+		std::lock_guard lock(_listenerLock);
 		_windowListeners.push_back({ userdata, callback });
 	}
 
 	void RemoveWindowListener(void* userdata)
 	{
+		std::lock_guard lock(_listenerLock);
 		std::erase_if(_windowListeners, [userdata](const WindowListenerEntry& e) {
 			return e.userdata == userdata;
 		});
@@ -254,23 +287,21 @@ public:
 
 	void DispatchWindowEvent(const char* pluginName, const char* windowId, bool opening)
 	{
-		auto listenersCopy = _windowListeners;
+		std::vector<WindowListenerEntry> listenersCopy;
+		{
+			std::lock_guard lock(_listenerLock);
+			if (_windowListeners.empty())
+				return;
+			listenersCopy = _windowListeners;
+		}
 		for (auto& e : listenersCopy) {
 			e.callback(pluginName, windowId, opening, e.userdata);
 		}
 	}
 
-	bool IsPluginWindowOpen(const char* pluginName, const char* windowId) const
-	{
-		for (auto* win : _windows) {
-			if (strcmp(win->PluginName(), pluginName) == 0 && strcmp(win->Id(), windowId) == 0) {
-				return win->IsOpen();
-			}
-		}
-		return false;
-	}
+	bool IsPluginWindowOpen(const char* pluginName, const char* windowId) const;
 
-	const char* GetCurrentRenderingPlugin() const { return _currentRenderingPlugin.c_str(); }
+	const char* GetCurrentRenderingPlugin() const { return _currentRenderingPlugin ? _currentRenderingPlugin : ""; }
 
 protected:
 	EventResult ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override;
@@ -301,15 +332,58 @@ private:
 		float sidebarIndent;
 	};
 
-	// --- Drawing (FUCK-Man.cpp) ---
-	LayoutMetrics CalcLayoutMetrics() const;
-	void          PushContentScale(const LayoutMetrics& a_m, bool a_ignoreUserScale = false);
-	void          PopContentScale();
-	void          DrawOverlays(const LayoutMetrics& a_m, bool a_menusHidden);
-	void          DrawMainWindow(const LayoutMetrics& a_m);
+	struct WindowEntry
+	{
+		FUCK::IWindow* window = nullptr;
+		std::string    pluginName;
+		std::string    id;
+		std::string    key;
+		std::string    fadeName;
+		std::string    cachedTitle;
+		std::string    windowLabel;
+		WindowState*   state   = nullptr;
+		bool           removed = false;
+	};
 
-	// --- Plugin windows (FUCK-Windows.cpp) ---
-	void DrawPluginWindows(const LayoutMetrics& a_m, bool a_passthroughOnly, bool a_globalMouseClick);
+	struct FrameUIContext
+	{
+		bool menusHidden         = false;
+		bool closeOnOpenMenuOpen = false;
+		bool cameraSuppressed    = false;
+		bool gameHUDHidden       = false;
+		bool hasAlphaOverrides   = false;
+	};
+
+	struct DesiredGameState
+	{
+		bool soft       = false;
+		bool hard       = false;
+		bool blur       = false;
+		bool hideHUD    = false;
+		bool vanity     = false;
+		bool blockInput = false;
+		bool cameraOnly = false;
+	};
+
+	struct InputCaptureSnapshot
+	{
+		std::atomic<bool>  wantCaptureKeyboard{ false };
+		std::atomic<bool>  wantCaptureMouse{ false };
+		std::atomic<bool>  wantTextInput{ false };
+		std::atomic<bool>  mouseDownLeft{ false };
+		std::atomic<float> mousePosX{ 0.0f };
+		std::atomic<float> mousePosY{ 0.0f };
+		std::atomic<bool>  valid{ false };
+	};
+
+	LayoutMetrics  CalcLayoutMetrics() const;
+	FrameUIContext QueryFrameUIContext() const;
+	void           PushContentScale(const LayoutMetrics& a_m, bool a_ignoreUserScale = false);
+	void           PopContentScale();
+	void           DrawOverlays(const LayoutMetrics& a_m, const FrameUIContext& a_ctx);
+	void           DrawMainWindow(const LayoutMetrics& a_m);
+
+	void DrawPluginWindows(const LayoutMetrics& a_m, const FrameUIContext& a_ctx, bool a_passthroughOnly, bool a_globalMouseClick);
 	void UpdateEditableWindow(WindowState& a_state, const ImVec2& a_pos, const ImVec2& a_size, const ImVec2& a_margin, bool a_scalable, bool a_rotatable);
 	void ResetEditableLayout(WindowState& a_state);
 	bool DrawResetIcon(float a_rowHeight);
@@ -328,6 +402,7 @@ private:
 	};
 
 	std::mutex                  _pendingLock;
+	std::atomic<bool>           _hasPendingCommands{ false };
 	std::vector<PendingCommand> _pendingCommands;
 
 	// From OpenTool(), taken as the menu opens or before its next frame, as the tool being drawn may be the one asking
@@ -335,17 +410,18 @@ private:
 	FUCK::ITool*              _revealedTool  = nullptr;  // The tool it opened on, for the sidebar to bring into view
 
 	// A copy of _windows for EnumerateHUDWidgets(), which other threads call
-	std::mutex                  _snapshotLock;
+	mutable std::mutex          _snapshotLock;
 	std::vector<FUCK::IWindow*> _windowSnapshot;
 
 	// HUD managers' alpha overrides, keyed "PluginName|WindowId"
 	mutable std::mutex _alphaLock;
+	std::atomic<bool>  _hasAlphaOverrides{ false };
 	StringMap<float>   _alphaOverrides;
 
 	void FlushPendingRegistrations();
+	void CompactRemovedWindows();
 	void WriteWorkspace();
 
-	// --- Sidebar (FUCK-Sidebar.cpp) ---
 	ImGuiID                 DrawSidebar(const SidebarMetrics& a_metrics, float a_height);
 	void                    RebuildToolLayout();
 	Sidebar::LevelBaselines ComputeLevelBaselines(const std::string& a_level, const std::vector<Sidebar::Entry>& a_entries);
@@ -355,10 +431,11 @@ private:
 	void                    KeepShownOrder(const StringMap<std::vector<Sidebar::Entry>>& a_shown);
 	std::string             GetNativeGroup(FUCK::ITool* a_tool);  // the tool's own group, after the user's group moves
 	std::string             ApplyGroupMoves(const std::string& a_path) const;
-	void UpdateGameState();
-	bool IsWindowSuppressed(const FUCK::IWindow* win) const;
-	bool IsBlocked(bool a_includeCamera, bool a_keyboard) const;
-	void RefreshGameHUDState();
+	void                    UpdateGameState(const FrameUIContext* a_ctx = nullptr);
+	void                    ApplyGameStateOnMainThread();
+	bool                    IsWindowSuppressed(const WindowEntry& a_entry, const FrameUIContext& a_ctx) const;
+	bool                    IsBlocked(bool a_includeCamera, bool a_keyboard, const FrameUIContext* a_ctx = nullptr) const;
+	void                    RefreshGameHUDState();
 
 	struct MenuListenerEntry
 	{
@@ -366,38 +443,45 @@ private:
 		void (*callback)(const char*, bool, void*);
 	};
 
-	std::vector<MenuListenerEntry> _menuListeners;
-
 	struct SettingsListenerEntry
 	{
 		void*            userdata;
 		SettingsCallback callback;
 	};
-	std::vector<SettingsListenerEntry> _settingsListeners;
 
-	std::vector<FUCK::ITool*>      _tools;
-	std::vector<FUCK::IWindow*>    _windows;
-	std::set<std::string>          _pausedMenus;    // Under _gameStateLock
-	std::mutex                     _gameStateLock;  // What UpdateGameState() has applied to the game
+	mutable std::mutex                 _listenerLock;
+	std::vector<MenuListenerEntry>     _menuListeners;
+	std::vector<SettingsListenerEntry> _settingsListeners;
+	std::vector<WindowListenerEntry>   _windowListeners;
+
+	std::vector<FUCK::ITool*>    _tools;
+	std::vector<WindowEntry>     _windows;
+	int                          _windowIterDepth = 0;
+	std::atomic<bool>            _anyWindowWasOpen{ false };
+	StringMap<RE::GFxMovieView*> _pausedMenus;
+	std::mutex                   _gameStateLock;
+	DesiredGameState             _desiredGameState{};
+	std::atomic<bool>            _gameStateSyncQueued{ false };
+	std::atomic<std::uint32_t>   _mainThreadId{ 0 };
+	InputCaptureSnapshot         _captureSnapshot;
+
+	std::mutex _workspaceLock;
 
 	StringMap<ToolOverrideState>  _toolOverrides;
 	StringMap<GroupOverrideState> _groupOverrides;
 
-	void SelectTool(FUCK::ITool* a_tool);  // Changes the open menu to a tool
+	void SelectTool(FUCK::ITool* a_tool);
 
-	FUCK::ITool* _activeTool      = nullptr;
-	bool         _isOpen          = false;
-	bool         _overConsole     = false;
-	bool         _workspaceLoaded = false;
+	FUCK::ITool*      _activeTool      = nullptr;
+	std::atomic<bool> _isOpen{ false };
+	std::atomic<bool> _overConsole{ false };
+	bool              _workspaceLoaded = false;
 
 	Sidebar::ToolLayout _layout;
 	bool                _layoutDirty = true;
 
-	// Groups moved into other groups (old path, new path), for the sidebar to carry their open state across
 	std::vector<std::pair<std::string, std::string>> _movedGroups;
 
-	// Saved: groups the user has moved, from the path the plugins give them to where they are now. A plugin's tools,
-	// including ones it adds after the move, follow their group there
 	StringMap<std::string> _groupMoves;
 
 	bool                                  _workspaceDirty = false;
@@ -405,50 +489,47 @@ private:
 
 	JournalMenuType _journalMenuType{ JournalMenuType::kUnknown };
 
-	// Game State
-	bool _isGameHardPaused = false;
-	bool _isGameSoftPaused = false;
-	bool _isGameBlurred    = false;
-	bool _isHudHidden      = false;
-	bool _isVanityBlocked  = false;
+	bool              _isGameHardPaused = false;
+	bool              _isGameSoftPaused = false;
+	bool              _isGameBlurred    = false;
+	bool              _isHudHidden      = false;
+	std::atomic<bool> _isVanityBlocked{ false };
 
-	// Whether the game has hidden its own HUD. Read from the HUD's mode on the UI thread, see RefreshGameHUDState()
-	std::atomic<bool> _isGameHUDHidden{ false };
-	std::atomic<bool> _hudReadQueued{ false };
+	std::atomic<bool>         _isGameHUDHidden{ false };
+	std::atomic<bool>         _hudReadQueued{ false };
+	mutable std::atomic<bool> _hudStateRequested{ false };
 
-	// API Driven Overrides
-	bool _apiHardPause     = false;
-	bool _apiSoftPause     = false;
-	Set<std::string> _apiVanityBlockers;  // API v8's, beside v7's single switches
-	Set<std::string> _apiHardPausers;
-	Set<std::string> _apiSoftPausers;
-	bool _forceCursor      = false;
-	bool _suspendRendering = false;
+	mutable std::mutex _apiOverrideLock;
+	std::atomic<bool>  _hasApiOverrides{ false };
+	std::atomic<bool>  _apiHardPause{ false };
+	std::atomic<bool>  _apiSoftPause{ false };
+	Set<std::string>   _apiVanityBlockers;
+	Set<std::string>   _apiHardPausers;
+	Set<std::string>   _apiSoftPausers;
+	std::atomic<bool>  _forceCursor{ false };
+	std::atomic<bool>  _suspendRendering{ false };
 
-	// Config / Settings State
 	FUCKConfig _cfg;
-	FUCKConfig _def;  // defaults
+	FUCKConfig _def;
 
 	float _activeScale         = 1.0f;
 	bool  _isIgnoringUserScale = false;
 
-	// Window Metrics
-	bool   _pendingWindowRestore = false;
-	bool   _windowIsDefault      = false;  // not moved or resized since the default was applied, so it follows a later font
-	float  _defaultWidthScale    = 0.0f;   // the font's width scale it was applied for
+	bool  _pendingWindowRestore = false;
+	bool  _windowIsDefault      = false;
+	float _defaultWidthScale    = 0.0f;
 
-	std::atomic<bool> _mainHovered{ false };  // the main window, as last drawn
-	std::atomic<int>  _scaleSteps{ 0 };       // UI scale steps not yet applied
-	std::atomic<bool> _scaleReset{ false };   // and Ctrl + 0
+	std::atomic<bool> _mainHovered{ false };
+	std::atomic<int>  _scaleSteps{ 0 };
+	std::atomic<bool> _scaleReset{ false };
 
 	ImVec2 _lastSavedPos{ 0.0f, 0.0f };
 	ImVec2 _lastSavedSize{ 0.0f, 0.0f };
 	bool   _isCollapsed  = false;
 	bool   _wasCollapsed = false;
 
-	// Built-in Tools
 	SettingsTool      _settingsTool;
 	ThemeEditorWindow _themeEditorWindow;
 
-	std::string _currentRenderingPlugin = "";
+	const char* _currentRenderingPlugin = "";
 };

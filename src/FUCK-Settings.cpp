@@ -418,17 +418,20 @@ void SettingsTool::Draw()
 						v.sortOrder  = 0;
 					}
 					// Moved groups go back to where their plugins put them, and their favourites go with them
+					std::vector<std::string> movedDestinations;
+					std::vector<std::string> restoredSources;
 					for (const auto& [from, to] : manager->_groupMoves) {
-						std::vector<std::string> favourites;
 						for (const auto& [k, v] : manager->_groupOverrides) {
-							if (v.isFavourited && Sidebar::IsInGroup(k, to))
-								favourites.push_back(k);
-						}
-						for (const auto& k : favourites) {
-							manager->_groupOverrides[k].isFavourited = false;
-							manager->_groupOverrides[from + k.substr(to.size())].isFavourited = true;
+							if (v.isFavourited && Sidebar::IsInGroup(k, to)) {
+								movedDestinations.push_back(k);
+								restoredSources.push_back(from + k.substr(to.size()));
+							}
 						}
 					}
+					for (const auto& k : movedDestinations)
+						manager->_groupOverrides[k].isFavourited = false;
+					for (const auto& k : restoredSources)
+						manager->_groupOverrides[k].isFavourited = true;
 					manager->_groupMoves.clear();
 					T.CancelEdit();
 					manager->OnOverridesChanged();
@@ -1262,9 +1265,9 @@ void SettingsTool::Draw()
 						pluginMap[tool->PluginName()].tools.push_back(tool->Name());
 					}
 				}
-				for (auto* win : manager->_windows) {
-					if (!string::is_empty(win->PluginName())) {
-						pluginMap[win->PluginName()].windows.push_back(win->Id());
+				for (const auto& entry : manager->_windows) {
+					if (!entry.removed && entry.window && !entry.pluginName.empty()) {
+						pluginMap[entry.pluginName].windows.push_back(entry.id);
 					}
 				}
 

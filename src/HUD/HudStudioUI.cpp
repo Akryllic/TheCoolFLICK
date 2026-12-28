@@ -74,7 +74,7 @@ namespace HUD
 			FUCK::SetTooltip("Target spacing gap used for magnetic snapping, Pack Row/Column, and Fit Row Width.");
 
 			ImGui::SameLine();
-			if (toggleBtn(ICON_FA_LAYER_GROUP " Base HUD", _editBaseHud, "Enable interactive editing of Skyrim's base HUD elements (Health, Magicka, Stamina, Compass, etc.)."))
+			if (toggleBtn(ICON_FA_LAYER_GROUP " Base HUD", _editBaseHud, "Enable interactive editing of Skyrim's base HUD and Scaleform mod widgets (Health, Compass, survival icons, etc.)."))
 				_editBaseHud = !_editBaseHud;
 
 			ImGui::SameLine();
@@ -159,7 +159,9 @@ namespace HUD
 						const char* kindTag = "[HUD Widget]";
 						if (ref.kind == ItemKind::kBaseHud) {
 							const auto* bs = FindBaseSnap(ref.key);
-							kindTag        = (bs && bs->fromTrueHud) ? "[TrueHUD]" : "[Base HUD]";
+							kindTag        = (bs && bs->fromModWidget) ? "[Mod Widget]" :
+							                 (bs && bs->fromTrueHud)   ? "[TrueHUD]" :
+							                                             "[Base HUD]";
 						}
 						ImGui::TextDisabled("%s", kindTag);
 						ImGui::Separator();
@@ -420,12 +422,48 @@ namespace HUD
 							}
 						}
 
+						bool hasModWidgets = false;
+						for (const auto& s : _baseSnaps) {
+							if (s.present && s.fromModWidget) {
+								hasModWidgets = true;
+								break;
+							}
+						}
+						if (hasModWidgets && ImGui::CollapsingHeader("Mod Widgets", ImGuiTreeNodeFlags_DefaultOpen)) {
+							for (const auto& s : _baseSnaps) {
+								if (!s.present || !s.fromModWidget)
+									continue;
+								const ItemRef ref{ ItemKind::kBaseHud, s.id };
+								const bool    sel = IsSelected(ref);
+								const bool    mod = s.state.IsModified();
+								const bool    lck = s.state.locked;
+
+								ImGui::PushID(s.id.c_str());
+								const char* visIcon = s.state.visMode == VisibilityMode::kAlwaysHidden  ? ICON_FA_EYE_SLASH " " :
+								                      s.state.visMode == VisibilityMode::kAlwaysVisible ? ICON_FA_EYE " " : "";
+								const std::string rowLabel = std::format("{}{}{}{}", lck ? ICON_FA_LOCK " " : "", visIcon, s.label, mod ? " *" : "");
+								if (ImGui::Selectable(rowLabel.c_str(), sel, ImGuiSelectableFlags_AllowOverlap)) {
+									if (ImGui::GetIO().KeyShift)
+										ToggleSelection(ref);
+									else
+										SelectSingle(ref);
+								}
+								if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+									if (!sel)
+										SelectSingle(ref);
+									_contextTarget    = ref;
+									_openContextPopup = true;
+								}
+								ImGui::PopID();
+							}
+						}
+
 						if (ImGui::CollapsingHeader("Base Game HUD", ImGuiTreeNodeFlags_DefaultOpen)) {
 							if (_baseSnaps.empty())
 								ImGui::TextDisabled("Load a save to edit the base game HUD.");
 							std::string lastCat;
 							for (const auto& s : _baseSnaps) {
-								if (!s.present)
+								if (!s.present || s.fromModWidget)
 									continue;
 								if (s.category != lastCat) {
 									lastCat = s.category;

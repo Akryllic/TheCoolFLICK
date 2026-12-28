@@ -107,14 +107,17 @@ namespace HUD
 
 	void ScaleformHUD::SyncHasOverridesLocked()
 	{
-		bool any = false;
+		bool any    = false;
+		bool anyMod = false;
 		for (const auto& [id, ov] : _overrides) {
 			if (ov.IsModified()) {
 				any = true;
-				break;
+				if (IsModWidgetId(id))
+					anyMod = true;
 			}
 		}
 		_hasAnyOverride.store(any, std::memory_order_release);
+		_hasModWidgetOverride.store(anyMod, std::memory_order_release);
 	}
 
 	void ScaleformHUD::RequestRestoreLocked(const std::string& a_id)
@@ -201,6 +204,7 @@ namespace HUD
 					clip.SetDisplayInfo(info);
 				}
 			}
+			RestoreModWidgetsOnPreLoad(ui, hudMovie);
 		}
 
 		// Main-thread state reset so post-load HUDMenu settles and captures clean baselines before re-applying overrides
@@ -214,6 +218,11 @@ namespace HUD
 		_baselines.clear();
 		_baselineIsTrueHud.clear();
 		_previewBackups.clear();
+		_modWidgetTracks.clear();
+		_skyUiSettle.clear();
+		_skyUiSlots.clear();
+		_skyUiRescanCooldown = 0;
+		_skyUiMissingScans   = 0;
 
 		std::scoped_lock lock(_lock);
 		_snapshots.clear();
@@ -260,14 +269,21 @@ namespace HUD
 
 		auto* movie = a_menu->uiMovie.get();
 
-		// Detect fresh HUDMenu construction (launch, save load, or menu reload)
+		// Detect fresh HUDMenu construction (launch, save load, or mid-session HUD reload)
 		if (movie != _lastMovie) {
-			_lastMovie     = movie;
-			_settleFrames  = 0;
-			_wasPreviewing = false;
+			if (_lastMovie != nullptr)
+				RestoreModWidgetsOnPreLoad(RE::UI::GetSingleton(), nullptr);
+			_lastMovie           = movie;
+			_settleFrames        = 0;
+			_wasPreviewing       = false;
+			_skyUiRescanCooldown = 0;
+			_skyUiMissingScans   = 0;
 			_baselines.clear();
 			_baselineIsTrueHud.clear();
 			_previewBackups.clear();
+			_modWidgetTracks.clear();
+			_skyUiSettle.clear();
+			_skyUiSlots.clear();
 		}
 
 		if (_settleFrames < kBaselineSettleFrames) {
@@ -291,6 +307,8 @@ namespace HUD
 		std::vector<std::string> restoresCopy;
 		const std::uint64_t      pubGen = _publishedGen.load(std::memory_order_acquire);
 		if (pubGen != _uiOverrideGen || pendingRestore) {
+			_skyUiRescanCooldown = 0;
+			_skyUiMissingScans   = 0;
 			std::scoped_lock lock(_lock);
 			if (_overrideGen != _uiOverrideGen) {
 				_uiOverrides   = _overrides;
@@ -736,6 +754,19 @@ namespace HUD
 
 				nextSnapshots.push_back(std::move(snap));
 			}
+		}
+
+		// Discover and process third-party Scaleform HUD overlay menus (e.g. Tears of Kyne) and SkyUI WidgetContainer widgets
+		bool hasModRestore = false;
+		for (const auto& rId : restoresCopy) {
+			if (IsModWidgetId(rId)) {
+				hasModRestore = true;
+				break;
+			}
+		}
+		if (needSnapshot || _hasModWidgetOverride.load(std::memory_order_acquire) || hasModRestore || _wasPreviewing) {
+			const bool flickHidHud = menuOpen && !editMode && !keepHudVisible;
+			ProcessModWidgets(ui, movie, rootVal, vis, visW, visH, screenW, screenH, needSnapshot, previewHidden, leavingPreview, flickHidHud, restoresCopy, nextSnapshots);
 		}
 
 		_wasPreviewing = previewHidden;

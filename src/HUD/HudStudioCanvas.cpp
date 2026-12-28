@@ -416,8 +416,10 @@ namespace HUD
 				if (IsSelected(ref))
 					continue;
 				any = true;
+				ImGui::PushID(s.id.c_str());
 				if (ImGui::MenuItem(s.label.c_str()))
 					a_onPick(ref);
+				ImGui::PopID();
 			}
 			if (any && !_pluginViews.empty())
 				ImGui::Separator();
@@ -426,8 +428,10 @@ namespace HUD
 				if (IsSelected(ref))
 					continue;
 				any = true;
+				ImGui::PushID(v.key.c_str());
 				if (ImGui::MenuItem(v.label.c_str()))
 					a_onPick(ref);
+				ImGui::PopID();
 			}
 			if (!any)
 				ImGui::TextDisabled("No other HUD elements");

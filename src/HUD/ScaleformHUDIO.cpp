@@ -106,6 +106,29 @@ namespace HUD
 		return nullptr;
 	}
 
+	bool ScaleformHUD::IsModWidgetId(std::string_view a_id)
+	{
+		std::string_view suffix;
+		if (a_id.starts_with("Menu:"))
+			suffix = a_id.substr(5);
+		else if (a_id.starts_with("SkyUI:"))
+			suffix = a_id.substr(6);
+		else
+			return false;
+		if (suffix.empty() || suffix.size() > 96)
+			return false;
+		for (unsigned char c : suffix) {
+			if (c < 0x20 || c > 0x7E)
+				return false;
+		}
+		return true;
+	}
+
+	bool ScaleformHUD::IsValidElementId(std::string_view a_id)
+	{
+		return FindDef(a_id) != nullptr || IsModWidgetId(a_id);
+	}
+
 	void ScaleformHUD::LoadLayout()
 	{
 		const std::string path = Settings::GetSingleton()->GetHudLayoutPath();
@@ -123,7 +146,7 @@ namespace HUD
 		std::scoped_lock lock(_lock);
 		_overrides.clear();
 		for (const auto& [id, saved] : file.elements) {
-			if (!FindDef(id))
+			if (!IsValidElementId(id))
 				continue;
 			auto ov = FromSave(saved);
 			if (ov.IsModified())
@@ -197,7 +220,7 @@ namespace HUD
 		}
 		_overrides.clear();
 		for (const auto& [id, ov] : a_overrides) {
-			if (FindDef(id) && ov.IsModified())
+			if (IsValidElementId(id) && ov.IsModified())
 				_overrides.emplace(id, ov);
 		}
 		_publishedGen.store(++_overrideGen, std::memory_order_release);
@@ -209,7 +232,7 @@ namespace HUD
 
 	void ScaleformHUD::SetOverride(const std::string& a_id, const BaseHudOverride& a_override)
 	{
-		if (!FindDef(a_id))
+		if (!IsValidElementId(a_id))
 			return;
 		std::scoped_lock lock(_lock);
 		if (!a_override.IsModified()) {
@@ -229,7 +252,7 @@ namespace HUD
 
 	void ScaleformHUD::MoveByScreenDelta(const std::string& a_id, float a_dxScreen, float a_dyScreen)
 	{
-		if (!FindDef(a_id) || (a_dxScreen == 0.0f && a_dyScreen == 0.0f))
+		if (!IsValidElementId(a_id) || (a_dxScreen == 0.0f && a_dyScreen == 0.0f))
 			return;
 
 		const auto  screenSize = RE::BSGraphics::Renderer::GetScreenSize();
@@ -275,7 +298,7 @@ namespace HUD
 
 	void ScaleformHUD::SetScale(const std::string& a_id, float a_scaleX, float a_scaleY)
 	{
-		if (!FindDef(a_id))
+		if (!IsValidElementId(a_id))
 			return;
 		std::scoped_lock lock(_lock);
 		auto&            ov = _overrides[a_id];
@@ -289,7 +312,7 @@ namespace HUD
 
 	void ScaleformHUD::SetRotation(const std::string& a_id, float a_rotation)
 	{
-		if (!FindDef(a_id))
+		if (!IsValidElementId(a_id))
 			return;
 		std::scoped_lock lock(_lock);
 		auto&            ov = _overrides[a_id];
@@ -302,7 +325,7 @@ namespace HUD
 
 	void ScaleformHUD::SetOpacity(const std::string& a_id, float a_opacity)
 	{
-		if (!FindDef(a_id))
+		if (!IsValidElementId(a_id))
 			return;
 		std::scoped_lock lock(_lock);
 		auto&            ov = _overrides[a_id];
@@ -313,7 +336,7 @@ namespace HUD
 
 	void ScaleformHUD::SetVisibilityMode(const std::string& a_id, VisibilityMode a_mode)
 	{
-		if (!FindDef(a_id))
+		if (!IsValidElementId(a_id))
 			return;
 		std::scoped_lock lock(_lock);
 		auto&            ov = _overrides[a_id];
@@ -328,7 +351,7 @@ namespace HUD
 
 	void ScaleformHUD::SetLocked(const std::string& a_id, bool a_locked)
 	{
-		if (!FindDef(a_id))
+		if (!IsValidElementId(a_id))
 			return;
 		std::scoped_lock lock(_lock);
 		auto&            ov = _overrides[a_id];
@@ -341,7 +364,7 @@ namespace HUD
 
 	void ScaleformHUD::ResetElement(const std::string& a_id)
 	{
-		if (!FindDef(a_id))
+		if (!IsValidElementId(a_id))
 			return;
 		std::scoped_lock lock(_lock);
 		_overrides.erase(a_id);

@@ -17,6 +17,8 @@ set(sources ${sources}
 	src/HUD/HudStudioUI.cpp
 	src/HUD/ScaleformHUD.cpp
 	src/HUD/ScaleformHUDIO.cpp
+	src/HUD/ScaleformModWidgets.cpp
+	src/HUD/ScaleformSkyUiWidgets.cpp
 	src/ImGui/Audio.cpp
 	src/ImGui/Backend/imgui_impl_skyrim.cpp
 	src/ImGui/GameFonts.cpp

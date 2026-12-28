@@ -41,6 +41,7 @@ namespace HUD
 		bool            activelyVisible = false;
 		bool            coreElement     = false;
 		bool            fromTrueHud     = false;
+		bool            fromModWidget   = false;
 		ImVec2          screenMin{ 0.0f, 0.0f };
 		ImVec2          screenMax{ 0.0f, 0.0f };
 		float           stageX       = 0.0f;
@@ -121,31 +122,81 @@ namespace HUD
 
 		struct Baseline
 		{
-			bool   captured         = false;
-			double x                = 0.0;
-			double y                = 0.0;
-			double xScale           = 100.0;
-			double yScale           = 100.0;
-			double rotation         = 0.0;
-			double alpha            = 100.0;
-			double lastAppliedAlpha = -1.0;
-			bool   visible          = true;
+			bool   captured          = false;
+			double x                 = 0.0;
+			double y                 = 0.0;
+			double xScale            = 100.0;
+			double yScale            = 100.0;
+			double rotation          = 0.0;
+			double alpha             = 100.0;
+			double lastAppliedAlpha  = -1.0;
+			bool   visible           = true;
+			bool   visModified       = false;
+			bool   alphaModified     = false;
+			bool   holderVisible     = true;
+			bool   holderVisModified = false;
 		};
 
 		struct PreviewBackup
 		{
-			bool   saved   = false;
-			bool   visible = true;
-			double alpha   = 100.0;
+			bool   saved           = false;
+			bool   visible         = true;
+			double alpha           = 100.0;
+			bool   hasHolderBackup = false;
+			bool   holderVisible   = true;
+		};
+
+		struct ModWidgetTrack
+		{
+			const RE::GFxMovieView* movie  = nullptr;
+			int                     settle = 0;
+			int                     wait   = 0;
+		};
+
+		struct SkyUiTrack
+		{
+			int settle = 0;
+			int wait   = 0;
+		};
+
+		struct SkyUiSlotCache
+		{
+			std::string holderPath;
+			std::string widgetPath;
+			std::string expectedStem;
+			std::string label;
+			bool        verifyUrl = true;
 		};
 
 		static const std::vector<ElementDef>& Catalog();
 		static const ElementDef*              FindDef(std::string_view a_id);
+		static bool                           IsValidElementId(std::string_view a_id);
+		static bool                           IsModWidgetId(std::string_view a_id);
+
+		static std::string FormatModWidgetLabel(std::string_view a_raw);
+		static bool        IsModClipInitialized(const RE::GFxValue::DisplayInfo& a_info, bool a_parentVisible);
+		static bool        HasRestoreId(const std::vector<std::string>& a_restores, std::string_view a_id);
 
 		void WriteLayoutFileLocked();
 		void SyncHasOverridesLocked();
 		void RequestRestoreLocked(const std::string& a_id);
 		void MarkMutationLocked(const std::string& a_id, const BaseHudOverride& a_ov);
+		void RevertModClipToBaseline(const std::string& a_id, RE::GFxValue& a_clip, RE::GFxValue* a_holder, const Baseline& a_base);
+		void ProcessModWidgetClip(std::string_view a_id, std::string_view a_label,
+			RE::GFxValue& a_root, const RE::GRectF& a_vis, float a_visW, float a_visH,
+			float a_screenW, float a_screenH, float a_parentScaleX, float a_parentScaleY,
+			RE::GFxValue& a_clip, RE::GFxValue::DisplayInfo& a_liveInfo,
+			RE::GFxValue* a_holderClip, bool a_parentVisible, bool a_suppressForceVisible, bool a_flickHidHud,
+			bool a_walkAll, bool a_needSnapshot, bool a_previewHidden, bool a_leavingPreview,
+			const std::vector<std::string>& a_restores, std::vector<BaseHudElementSnapshot>& a_outSnapshots);
+		void ProcessModWidgets(RE::UI* a_ui, RE::GFxMovieView* a_hudMovie, RE::GFxValue& a_hudRoot, const RE::GRectF& a_hudVis, float a_hudVisW, float a_hudVisH,
+			float a_screenW, float a_screenH, bool a_needSnapshot, bool a_previewHidden, bool a_leavingPreview, bool a_flickHidHud,
+			const std::vector<std::string>& a_restores, std::vector<BaseHudElementSnapshot>& a_outSnapshots);
+		void ProcessSkyUiWidgets(RE::GFxMovieView* a_hudMovie, RE::GFxValue& a_hudRoot, const RE::GRectF& a_hudVis, float a_hudVisW, float a_hudVisH,
+			float a_screenW, float a_screenH, bool a_walkAll, bool a_needSnapshot, bool a_previewHidden, bool a_leavingPreview, bool a_suppressForceVisible, bool a_flickHidHud,
+			const std::vector<std::string>& a_restores, std::vector<BaseHudElementSnapshot>& a_outSnapshots);
+		void RestoreModWidgetsOnPreLoad(RE::UI* a_ui, RE::GFxMovieView* a_hudMovie);
+		void RestoreSkyUiWidgetsOnPreLoad(RE::GFxMovieView* a_hudMovie);
 
 		// Lock order: ImGui::Renderer::frameLock -> ScaleformHUD::_lock (pure leaf lock)
 		mutable std::mutex _lock;
@@ -162,6 +213,7 @@ namespace HUD
 		std::atomic<bool>          _keepHudVisible{ false };
 		std::atomic<bool>          _previewHidden{ false };
 		std::atomic<bool>          _hasAnyOverride{ false };
+		std::atomic<bool>          _hasModWidgetOverride{ false };
 		std::atomic<bool>          _hasPendingRestore{ false };
 		std::atomic<bool>          _hasDirtyLayout{ false };
 		std::atomic<std::uint64_t> _publishedGen{ 0 };
@@ -174,8 +226,13 @@ namespace HUD
 		bool                       _trueHudForcedVisible = false;
 		std::uint64_t              _uiOverrideGen        = 0;
 		StringMap<BaseHudOverride> _uiOverrides;
-		StringMap<Baseline>        _baselines;
-		StringMap<bool>            _baselineIsTrueHud;
-		StringMap<PreviewBackup>   _previewBackups;
+		StringMap<Baseline>              _baselines;
+		StringMap<bool>                  _baselineIsTrueHud;
+		StringMap<PreviewBackup>         _previewBackups;
+		StringMap<ModWidgetTrack>          _modWidgetTracks;
+		StringMap<SkyUiTrack>              _skyUiSettle;
+		StringMap<SkyUiSlotCache>          _skyUiSlots;
+		int                                _skyUiRescanCooldown = 0;
+		int                                _skyUiMissingScans   = 0;
 	};
 }

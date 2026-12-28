@@ -16,4 +16,6 @@ namespace Physics
 	void OnDataLoaded();
 	// Each frame: starts or stops CBPC as a session asks for physics in a paused game
 	void OnFrame();
+	// Resets cached CBPC state before a save loads
+	void OnPreLoadGame();
 }

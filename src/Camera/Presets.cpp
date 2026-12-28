@@ -6,6 +6,19 @@
 
 namespace
 {
+	bool IsWindowsReservedName(std::string_view a_name)
+	{
+		std::string upper;
+		upper.reserve(a_name.size());
+		for (char c : a_name)
+			upper.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+		if (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL")
+			return true;
+		if (upper.size() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper[3] >= '1' && upper[3] <= '9')
+			return true;
+		return false;
+	}
+
 	// A name as a file or folder name, keeping it readable
 	std::string ToFileName(std::string_view a_name)
 	{
@@ -20,7 +33,29 @@ namespace
 		while (!name.empty() && (name.back() == ' ' || name.back() == '.')) {
 			name.pop_back();
 		}
+		if (IsWindowsReservedName(name)) {
+			name.insert(name.begin(), '_');
+		}
 		return name;
+	}
+
+	template <class T>
+	bool WriteJsonAtomic(const T& a_value, const std::string& a_path)
+	{
+		const std::string temp = a_path + ".tmp";
+		std::string       buffer;
+		std::error_code   ec;
+		if (auto err = glz::write_file_json(a_value, temp, buffer)) {
+			logger::warn("Camera presets: couldn't write {} ({})", a_path, glz::format_error(err, buffer));
+			fs::remove(temp, ec);
+			return false;
+		}
+		if (!::MoveFileExW(fs::path(temp).c_str(), fs::path(a_path).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+			logger::warn("Camera presets: couldn't replace {} (error {})", a_path, ::GetLastError());
+			fs::remove(temp, ec);
+			return false;
+		}
+		return true;
 	}
 
 	bool LessByName(const std::string& a_left, const std::string& a_right)
@@ -105,8 +140,10 @@ namespace Camera
 		if (!fs::is_directory(_folder, ec))
 			return;
 
-		for (const auto& entry : fs::directory_iterator(_folder, ec)) {
-			if (!entry.is_regular_file(ec) || entry.path().extension() != ".json")
+		for (fs::directory_iterator it(_folder, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+			std::error_code entryEc;
+			const auto&     entry = *it;
+			if (!entry.is_regular_file(entryEc) || entryEc || clib_util::string::tolower(entry.path().extension().string()) != ".json")
 				continue;
 
 			// Unknown keys are skipped, so a file written by a later version still loads
@@ -159,11 +196,8 @@ namespace Camera
 		std::error_code ec;
 		fs::create_directories(fs::path(_listFile).parent_path(), ec);
 
-		PresetList  list{ .presets = _presets, .last = _last };
-		std::string buffer;
-		if (auto err = glz::write_file_json(list, _listFile, buffer)) {
-			logger::warn("Camera presets: couldn't write {} ({})", _listFile, glz::format_error(err, buffer));
-		}
+		PresetList list{ .presets = _presets, .last = _last };
+		WriteJsonAtomic(list, _listFile);
 	}
 
 	void Presets::Write(std::size_t a_index) const
@@ -179,10 +213,7 @@ namespace Camera
 		std::error_code ec;
 		fs::create_directories(_folder, ec);
 
-		std::string buffer;
-		if (auto err = glz::write_file_json(_presets[a_index], _files[a_index], buffer)) {
-			logger::warn("Camera presets: couldn't write {} ({})", _files[a_index], glz::format_error(err, buffer));
-		}
+		WriteJsonAtomic(_presets[a_index], _files[a_index]);
 	}
 
 	std::string Presets::MakeFilePath(std::string_view a_name) const

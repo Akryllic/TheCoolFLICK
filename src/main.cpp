@@ -14,6 +14,10 @@
 #include "System/Hooks.h"
 #include "System/Hotkeys.h"
 #include "System/Input.h"
+#include "System/ItemPreview.h"
+#include "System/Journal.h"
+#include "System/ModelRender.h"
+#include "System/Obstructions.h"
 #include "System/Papyrus.h"
 #include "System/Settings.h"
 
@@ -44,12 +48,14 @@ void OnInit(SKSE::MessagingInterface::Message* a_msg)
 		break;
 
 	case SKSE::MessagingInterface::kDataLoaded:
+		FUCKMan::GetSingleton()->SetMainThreadId(::GetCurrentThreadId());
 		if (auto ui = RE::UI::GetSingleton()) {
 			ui->AddEventSink<RE::MenuOpenCloseEvent>(FUCKMan::GetSingleton());
 		}
 
 		Translation::Manager::GetSingleton()->BuildTranslationMap();
 		Console::Install();
+		ItemPreview::Install();
 		Camera::Manager::InstallLateHooks();
 		Physics::OnDataLoaded();
 		ImGui::Styles::GetSingleton()->OnStyleRefresh();
@@ -60,9 +66,20 @@ void OnInit(SKSE::MessagingInterface::Message* a_msg)
 
 	case SKSE::MessagingInterface::kNewGame:
 	case SKSE::MessagingInterface::kPreLoadGame:
+		MANAGER(Camera)->OnPreLoadGame();
+		Physics::OnPreLoadGame();
 		Effects::Reset();
-		ImGui::ClearFormCaches();
+		Obstructions::ResetAll();
 		MANAGER(Freeze)->ReleaseAll();
+		ModelRender::OnPreLoadGame();
+		ItemPreview::OnPreLoadGame();
+		Hooks::Journal::OnPreLoadGame();
+		Hooks::OnPreLoadGame();
+		FUCKMan::GetSingleton()->OnPreLoadGame();
+		{
+			std::scoped_lock lock(ImGui::Renderer::frameLock);
+			ImGui::ClearFormCaches();
+		}
 		break;
 	}
 }
@@ -133,7 +150,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 		ImGui::Renderer::LoadSettings(ini);
 	});
 
-	FUCKMan::GetSingleton();
+	FUCKMan::GetSingleton()->SetMainThreadId(::GetCurrentThreadId());
 
 	Settings::Core.Load([](auto& ini) {
 		FUCKMan::GetSingleton()->LoadSettings(ini);
@@ -143,14 +160,16 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 	});
 	MANAGER(Camera)->LoadSettings();
 
-	SKSE::AllocTrampoline(14 * 5);
+	SKSE::AllocTrampoline(128);
 	Hooks::Install();
 	ImGui::Renderer::Install();
 
-	SKSE::GetPapyrusInterface()->Register(Papyrus::Register);
+	if (auto* papyrus = SKSE::GetPapyrusInterface()) {
+		papyrus->Register(Papyrus::Register);
+	}
 
 	const auto messaging = SKSE::GetMessagingInterface();
-	if (!messaging->RegisterListener(OnInit))
+	if (!messaging || !messaging->RegisterListener(OnInit))
 		return false;
 
 	return true;

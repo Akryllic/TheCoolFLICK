@@ -16,6 +16,10 @@ namespace Camera
 			core(a_host)
 		{}
 
+		explicit Session(const Core& a_core) :
+			core(a_core)
+		{}
+
 		Core core;
 
 		FUCK::ICameraClient*     client = nullptr;
@@ -124,6 +128,11 @@ namespace Camera
 		RE::CameraState previousCameraState = ThirdPersonStateID();
 		bool            enteredFreeCamera   = false;
 		bool            disabledSaving      = false;
+
+		// Cached head radius for HeadClearance() so the face node is not walked every frame
+		RE::FormID cachedHeadActor  = 0;
+		float      cachedHeadScale  = 0.0f;
+		float      cachedHeadRadius = 0.0f;
 	};
 
 	// Owns the camera sessions, the offset and free-camera bases, the camera's settings and its applets.
@@ -143,9 +152,28 @@ namespace Camera
 		void LoadSettings();
 		void SaveSettings() const;
 
+		// Snapshot of ImGui UI interaction state published on the render thread so game-thread camera controls never touch GImGui directly
+		struct UISnapshot
+		{
+			bool  popupOpen{ false };
+			bool  windowHovered{ false };
+			bool  anyItemHovered{ false };
+			bool  anyItemActive{ false };
+			bool  wantTextInput{ false };
+			float displayW{ 0.0f };
+			float displayH{ 0.0f };
+			float mouseX{ 0.0f };
+			float mouseY{ 0.0f };
+		};
+
+		UISnapshot GetUISnapshot() const;
+
+		// Ends all sessions and restores engine camera/actor state before a save loads
+		void OnPreLoadGame();
+
 		bool BeginSession(const FUCK::CameraSessionOptions* a_options);
 		void EndSession(FUCK::ICameraClient* a_client);
-		bool IsActive(const FUCK::ICameraClient* a_client) const { return a_client && _current && _current->client == a_client; }
+		bool IsActive(const FUCK::ICameraClient* a_client) const;
 		bool IsPaused(const FUCK::ICameraClient* a_client) const;
 
 		// Offset bases: driven by the client around the game's camera update
@@ -210,12 +238,14 @@ namespace Camera
 		// A drag button (right, middle, RB) is down. One already held as the first session began, such as a held cast's, counts only once it's
 		// let go and pressed again
 		bool ButtonDown(std::uint32_t a_key) const;
+		// Lock-free atomic fast-paths safe from any thread (including Physics::Inner and input hooks)
+		bool HasActiveSession() const { return _hasActiveSession.load(std::memory_order_relaxed); }
 		// Whether a tap of RB, the camera's gamepad modifier, should reach the game. Not with kBlockControls, as the game then gets nothing
-		bool PassesModifierTaps() const { return _current && _inputAllowed && !(_current->flags & FUCK::CameraSessionFlags::kBlockControls); }
-		bool IsPausing() const { return _current && (_current->flags & FUCK::CameraSessionFlags::kFreezeTime); }
-		bool RunsPhysics() const { return _current && (_current->flags & FUCK::CameraSessionFlags::kRunPhysics); }
+		bool PassesModifierTaps() const { return _passesModifierTaps.load(std::memory_order_relaxed); }
+		bool IsPausing() const { return _isPausing.load(std::memory_order_relaxed); }
+		bool RunsPhysics() const { return _runsPhysics.load(std::memory_order_relaxed); }
 		// Any session holds off the idle vanity camera, which would take the camera from it
-		bool BlocksVanity() const { return _current != nullptr; }
+		bool BlocksVanity() const { return _hasActiveSession.load(std::memory_order_relaxed); }
 
 		// CameraEventListener: told as a session begins, ends or changes its subject
 		void AddListener(void* a_userdata, void (*a_callback)(int, const char*, void*));
@@ -296,13 +326,28 @@ namespace Camera
 		void UpdateCinemacam();
 		void UpdateTDM();
 		void Notify(FUCK::CameraEvent a_event, const std::string& a_context) const;
+		void SyncAtomicsLocked();
+		bool IsActiveLocked(const FUCK::ICameraClient* a_client) const { return a_client && _current && _current->client == a_client; }
 
 		struct Listener
 		{
 			void* userdata;
 			void (*callback)(int, const char*, void*);
 		};
+		mutable std::mutex    _listenerLock;
 		std::vector<Listener> _listeners;
+
+		mutable std::recursive_mutex _lock;
+
+		std::atomic<bool> _hasActiveSession{ false };
+		std::atomic<bool> _hasPendingResume{ false };
+		std::atomic<bool> _resumeTaskQueued{ false };
+		std::atomic<bool> _runsPhysics{ false };
+		std::atomic<bool> _isPausing{ false };
+		std::atomic<bool> _passesModifierTaps{ false };
+
+		mutable std::mutex _uiSnapshotLock;
+		UISnapshot         _uiSnapshot;
 
 		Config _config;
 
@@ -321,15 +366,22 @@ namespace Camera
 
 		bool GetShownView(FUCK::CameraPose& a_view) const;
 
-		// The view on screen as the last frame was drawn, for kStartFromView, so a client moving the camera before it begins doesn't change it
-		std::optional<FUCK::CameraPose>       _shownView;
-		std::chrono::steady_clock::time_point _shownViewAt;
-		const FUCK::ICameraClient*            _shownViewBy = nullptr;  // whose session showed it, none for the game's own
+		// Raw transform/FOV on screen as the last frame was drawn, converted to angles lazily on kStartFromView
+		struct ShownRaw
+		{
+			RE::NiPoint3                          translate;
+			RE::NiMatrix3                         rotate;
+			float                                 fov   = 0.0f;
+			std::chrono::steady_clock::time_point at;
+			const FUCK::ICameraClient*            by    = nullptr;
+			bool                                  valid = false;
+		};
+		ShownRaw _shownRaw;
 
 		// The applet's frame state, shared as only the current session draws it
-		bool  _presetHovered = false;  // the list is open over an entry, so Ctrl+1-9 assigns rather than loads
-		float _deleteButtonW = 0.0f;
-		float _saveButtonW   = 0.0f;
+		std::atomic<bool> _presetHovered{ false };  // the list is open over an entry, so Ctrl+1-9 assigns rather than loads
+		float             _deleteButtonW = 0.0f;
+		float             _saveButtonW   = 0.0f;
 
 		bool _holdsSmoothCam   = false;
 		bool _holdsTDMYaw      = false;

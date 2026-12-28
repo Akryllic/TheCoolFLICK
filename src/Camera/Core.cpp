@@ -92,9 +92,25 @@ namespace
 		return *modifier;
 	}
 
+	// Read the active view frustum safely across SE, AE, and VR
+	bool GetViewFrustum(RE::NiCamera* a_worldCam, RE::NiFrustum& a_out)
+	{
+		if (!a_worldCam)
+			return false;
+		if (REL::Module::IsVR()) {
+			const auto& eyes = a_worldCam->GetVRRuntimeData().eyeFrustums;
+			if (eyes.empty())
+				return false;
+			a_out = eyes[0];
+			return true;
+		}
+		a_out = a_worldCam->GetRuntimeData2().viewFrustum;
+		return true;
+	}
+
 	// the first or third-person camera's FOV control, whose z the modifier's taken from each frame while the game runs (Improved Camera
 	// adds its own zoom to it), so FUCK's goes there too. none for other cameras
-	float* FovControlZ()
+	RE::NiNode* FovControlNode()
 	{
 		auto camera = RE::PlayerCamera::GetSingleton();
 		if (!camera || !camera->currentState)
@@ -112,13 +128,11 @@ namespace
 
 		if (id == RE::CameraState::kFirstPerson) {
 			if (auto state = static_cast<RE::FirstPersonState*>(getState(RE::CameraState::kFirstPerson))) {
-				if (auto node = state->firstPersonFOVControl)
-					return &node->local.translate.z;
+				return state->firstPersonFOVControl;
 			}
 		} else if (id == thirdPersonID || id == mountID || id == dragonID) {
 			if (auto state = static_cast<RE::ThirdPersonState*>(getState(thirdPersonID))) {
-				if (auto node = state->thirdPersonFOVControl)
-					return &node->local.translate.z;
+				return state->thirdPersonFOVControl;
 			}
 		}
 		return nullptr;
@@ -136,11 +150,9 @@ namespace Camera
 
 	bool Core::GetCurrentFov(float& a_horizontal, float& a_vertical)
 	{
-		auto worldCam = RE::Main::WorldRootCamera();
-		if (!worldCam)
+		RE::NiFrustum frustum{};
+		if (!GetViewFrustum(RE::Main::WorldRootCamera(), frustum))
 			return false;
-
-		const auto& frustum = worldCam->GetRuntimeData2().viewFrustum;
 		if (frustum.fTop <= 0.0f || frustum.fRight <= 0.0f)
 			return false;
 
@@ -218,7 +230,7 @@ namespace Camera
 
 	void Core::Move(const FUCK::CameraMoveEx& a_move, const Config& a_settings, bool a_isGamepad, float a_mult, float a_interval)
 	{
-		a_interval = std::min(a_interval, 0.1f);
+		a_interval = std::isfinite(a_interval) ? std::clamp(a_interval, 0.0f, 0.1f) : 0.0f;
 
 		if (!a_isGamepad) {
 			UpdateKbmAcceleration(a_move.panX != 0.0f || a_move.panZ != 0.0f, a_interval);
@@ -245,11 +257,13 @@ namespace Camera
 		_isZooming |= a_move.zoom != 0.0f;
 		if (a_move.pitch != 0.0f)
 			ClampPitch();
+		if (a_move.fov != 0.0f)
+			ClampFovOffset();
 	}
 
 	void Core::Update(const FUCK::CameraControlState& a_state, const Config& a_settings, float a_interval)
 	{
-		a_interval = std::min(a_interval, 0.1f);
+		a_interval = std::isfinite(a_interval) ? std::clamp(a_interval, 0.0f, 0.1f) : 0.0f;
 
 		if (_framingSettleFrames > 0) {
 			--_framingSettleFrames;
@@ -306,6 +320,9 @@ namespace Camera
 	{
 		FrameInput in;
 
+		auto* const manager = Manager::GetSingleton();
+		const auto  ui      = manager->GetUISnapshot();
+
 		in.isGamepad    = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
 		in.mouseLocked  = a_state.mouseLocked;
 
@@ -314,15 +331,15 @@ namespace Camera
 		in.altDown      = FUCK::IsModifierPressed(FUCK::Modifier::kAlt);
 
 		in.lbDown       = FUCK::IsInputDown(Keys::kGP_LB);
-		in.rbDown       = Manager::GetSingleton()->ButtonDown(Keys::kGP_RB);
+		in.rbDown       = manager->ButtonDown(Keys::kGP_RB);
 
-		in.mmbDown      = Manager::GetSingleton()->ButtonDown(Keys::kMouse_Middle);
-		in.rmbDown      = Manager::GetSingleton()->ButtonDown(Keys::kMouse_Right);
+		in.mmbDown      = manager->ButtonDown(Keys::kMouse_Middle);
+		in.rmbDown      = manager->ButtonDown(Keys::kMouse_Right);
 
-		in.isPopupOpen  = FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup);
+		in.isPopupOpen  = ui.popupOpen;
 
-		in.isUIHovered  = a_state.uiShown && (FUCK::IsWindowHovered(1) || FUCK::IsAnyItemHovered());
-		in.isItemActive = a_state.uiShown && FUCK::IsAnyItemActive();
+		in.isUIHovered  = a_state.uiShown && (ui.windowHovered || ui.anyItemHovered);
+		in.isItemActive = a_state.uiShown && ui.anyItemActive;
 
 		bool disableGP     = in.isGamepad && a_state.gamepadBlocked;
 		bool isGlobalMouse = in.mmbDown && !in.isItemActive && !in.mouseLocked && !in.isUIHovered;
@@ -359,6 +376,7 @@ namespace Camera
 			HandleGamepad (in, a_settings, a_interval);
 
 			ClampPitch();
+			ClampFovOffset();
 		}
 
 		HandleSubjectRotation(in, a_settings, a_interval);
@@ -426,6 +444,13 @@ namespace Camera
 		}
 
 		_targetCamRotX = std::clamp(_targetCamRotX, basePitch - PITCH_CLAMP_LIMIT, basePitch + PITCH_CLAMP_LIMIT);
+	}
+
+	void Core::ClampFovOffset()
+	{
+		if (_baseFov > 0.0f) {
+			_targetFovOffset = std::clamp(_targetFovOffset, MIN_FOV - _baseFov, MAX_FOV - _baseFov);
+		}
 	}
 
 	void Core::UpdateFramingBlend(float a_interval)
@@ -608,7 +633,7 @@ namespace Camera
 				rotAmount                        = a_in.mouseDelta.x * MOUSE_TURN_SPEED;
 			}
 			// The drag's speed over its last moments, so one that slowed to a stop before release has nothing left to carry
-			if (a_interval > 0.0f)
+			if (a_interval > 1e-4f)
 				_turnSpeed = std::lerp(_turnSpeed, rotAmount / a_interval, SmoothFactor(TURN_SPEED_RATE, a_interval));
 		} else if (allowGPRot) {
 			constexpr float GAMEPAD_TURN_SPEED = 3.0f;  // radians per second
@@ -707,15 +732,15 @@ namespace Camera
 		WorldFovModifier() = _baseModifier + a_offset;
 		// A switch of camera mid-session (a script going to first person) moves FUCK's FOV to the new camera's control, and gives the
 		// last one back its own, so it doesn't open narrowed once the game switches to it again
-		const auto z = FovControlZ();
-		if (z != _fovControl) {
-			if (_fovControl)
-				*_fovControl = _baseControlZ;
-			_fovControl   = z;
-			_baseControlZ = z ? *z : 0.0f;
+		auto* const node = FovControlNode();
+		if (node != _fovControlNode.get()) {
+			if (_fovControlNode)
+				_fovControlNode->local.translate.z = _baseControlZ;
+			_fovControlNode = RE::NiPointer<RE::NiNode>(node);
+			_baseControlZ   = node ? node->local.translate.z : 0.0f;
 		}
-		if (z)
-			*z = _baseControlZ + a_offset;
+		if (node)
+			node->local.translate.z = _baseControlZ + a_offset;
 	}
 
 	void Core::CaptureBaseFov()
@@ -725,11 +750,11 @@ namespace Camera
 			return;
 
 		if (auto camera = RE::PlayerCamera::GetSingleton()) {
-			const auto z  = FovControlZ();
-			_fovControl   = z;
-			_baseControlZ = z ? *z : 0.0f;
-			_baseModifier = WorldFovModifier();
-			_baseFov      = camera->GetRuntimeData2().worldFOV + _baseModifier;
+			auto* const node = FovControlNode();
+			_fovControlNode  = RE::NiPointer<RE::NiNode>(node);
+			_baseControlZ    = node ? node->local.translate.z : 0.0f;
+			_baseModifier    = WorldFovModifier();
+			_baseFov         = camera->GetRuntimeData2().worldFOV + _baseModifier;
 		}
 	}
 
@@ -914,11 +939,9 @@ namespace Camera
 	void Core::UpdateFraming(const RE::NiPoint3& a_pivot, bool a_ease)
 	{
 		// Bail if anything isn't ready yet. It's tried again next frame
-		auto worldCam = RE::Main::WorldRootCamera();
-		if (!worldCam)
+		RE::NiFrustum frustum{};
+		if (!GetViewFrustum(RE::Main::WorldRootCamera(), frustum))
 			return;
-
-		const auto& frustum = worldCam->GetRuntimeData2().viewFrustum;
 		if (frustum.fTop <= 0.01f || frustum.fRight <= 0.01f)
 			return;
 
@@ -928,8 +951,9 @@ namespace Camera
 
 		// Measured at the FOV the session opened at, so changing it zooms on the framing rather than moving the camera to keep the body its
 		// size, which a narrow FOV would carry out through the walls. The frustum is at the FOV the last frame was drawn at
-		const float drawnFov = s_drawnFov > 0.0f ? s_drawnFov : _baseFov + _appliedFovOffset;
-		const float lens     = _baseFov > 0.0f ? FovScale(drawnFov, _baseFov + _startFovOffset) : 1.0f;
+		const float prevDrawn = s_drawnFov.load(std::memory_order_relaxed);
+		const float drawnFov  = prevDrawn > 0.0f ? prevDrawn : _baseFov + _appliedFovOffset;
+		const float lens      = _baseFov > 0.0f ? FovScale(drawnFov, _baseFov + _startFovOffset) : 1.0f;
 
 		auto framing = FrameFullBody(body, _originalRotate, frustum.fTop * lens, frustum.fRight * lens, _framingMargin, _framingRect);
 		if (!framing)
@@ -1077,16 +1101,16 @@ namespace Camera
 	std::optional<FocusPoint> Core::PickFocus(const RE::NiPoint3& a_translate, const RE::NiMatrix3& a_rotate, bool a_atCursor)
 	{
 		// The line as how far across and up it goes for each unit ahead
-		float aimX = 0.0f;
-		float aimZ = 0.0f;
-		if (a_atCursor) {
-			const auto   worldCam = RE::Main::WorldRootCamera();
-			const ImVec2 size     = FUCK::GetDisplaySize();
-			const ImVec2 mouse    = FUCK::GetMousePos();
-			if (worldCam && size.x > 0.0f && size.y > 0.0f && mouse.x >= 0.0f && mouse.y >= 0.0f && mouse.x <= size.x && mouse.y <= size.y) {
-				const auto& frustum = worldCam->GetRuntimeData2().viewFrustum;
-				aimX                = (mouse.x / size.x * 2.0f - 1.0f) * frustum.fRight;
-				aimZ                = (1.0f - mouse.y / size.y * 2.0f) * frustum.fTop;
+		RE::NiFrustum frustum{};
+		const bool    hasFrustum = GetViewFrustum(RE::Main::WorldRootCamera(), frustum);
+		float         aimX       = 0.0f;
+		float         aimZ       = 0.0f;
+		if (a_atCursor && hasFrustum) {
+			const auto ui = Manager::GetSingleton()->GetUISnapshot();
+			if (ui.displayW > 0.0f && ui.displayH > 0.0f &&
+				ui.mouseX >= 0.0f && ui.mouseY >= 0.0f && ui.mouseX <= ui.displayW && ui.mouseY <= ui.displayH) {
+				aimX = (ui.mouseX / ui.displayW * 2.0f - 1.0f) * frustum.fRight;
+				aimZ = (1.0f - ui.mouseY / ui.displayH * 2.0f) * frustum.fTop;
 			}
 		}
 
@@ -1113,8 +1137,7 @@ namespace Camera
 		}
 
 		// Aimed nowhere near them, e.g. the cursor over a menu's list beside them, the head rather than whichever part's least far off
-		const auto  worldCam = RE::Main::WorldRootCamera();
-		const float within   = worldCam ? FOCUS_NEAR * worldCam->GetRuntimeData2().viewFrustum.fTop : 0.0f;
+		const float within = hasFrustum ? FOCUS_NEAR * frustum.fTop : 0.0f;
 		if (best && within > 0.0f && bestMiss > within * within) {
 			if (const auto head = _host.GetFocusPoint(FocusPoint::kHead); head && (toView * (*head - a_translate)).y >= FOCUS_MIN_DEPTH)
 				best = FocusPoint::kHead;
@@ -1163,14 +1186,14 @@ namespace Camera
 
 		// Framed, zooming in brings the pivot to the middle of the framing area, where a framed part (FR's hair shot) puts it. Left where
 		// it is, a whole body's head pivot stays up near the top of the frame
-		float      goalX    = aimX;
-		float      goalZ    = aimZ;
-		const auto worldCam = RE::Main::WorldRootCamera();
-		const bool toGoal   = _host.FramesPart() && hasView && _isFramed && _hasFraming && !_keepView && worldCam;
+		float         goalX = aimX;
+		float         goalZ = aimZ;
+		RE::NiFrustum frustum{};
+		const bool    toGoal = _host.FramesPart() && hasView && _isFramed && _hasFraming && !_keepView &&
+		                       GetViewFrustum(RE::Main::WorldRootCamera(), frustum);
 		if (toGoal) {
-			const auto& frustum = worldCam->GetRuntimeData2().viewFrustum;
-			goalX               = _framingRect.centreX * frustum.fRight;
-			goalZ               = _framingRect.centreY * frustum.fTop;
+			goalX = _framingRect.centreX * frustum.fRight;
+			goalZ = _framingRect.centreY * frustum.fTop;
 		}
 
 		if (_host.FramesPart() && !toGoal) {
@@ -1236,11 +1259,11 @@ namespace Camera
 	{
 		constexpr float HEAD_CLEARANCE_MARGIN = 2.0f;
 
-		const float radius   = _host.GetHeadRadius();
-		const auto  worldCam = RE::Main::WorldRootCamera();
-		if (radius <= 0.0f || !worldCam)
+		const float   radius = _host.GetHeadRadius();
+		RE::NiFrustum frustum{};
+		if (radius <= 0.0f || !GetViewFrustum(RE::Main::WorldRootCamera(), frustum))
 			return 0.0f;
-		return radius + worldCam->GetRuntimeData2().viewFrustum.fNear + HEAD_CLEARANCE_MARGIN;
+		return radius + frustum.fNear + HEAD_CLEARANCE_MARGIN;
 	}
 
 	// Pushed straight out from the head, whichever move brought it in
@@ -1341,7 +1364,7 @@ namespace Camera
 	{
 		CaptureBaseFov();
 		if (_baseFov != 0.0f) {
-			_startFovOffset  = a_fov > 0.0f ? a_fov - _baseFov : 0.0f;  // 0 for the game's
+			_startFovOffset  = a_fov > 0.0f ? ClampFov(a_fov) - _baseFov : 0.0f;  // 0 for the game's
 			_targetFovOffset = _startFovOffset;
 		}
 	}
@@ -1355,7 +1378,7 @@ namespace Camera
 
 		CaptureBaseFov();
 		if (a_offsets.fov > 0.0f && _baseFov != 0.0f) {
-			_targetFovOffset = a_offsets.fov - _baseFov;
+			_targetFovOffset = ClampFov(a_offsets.fov) - _baseFov;
 		}
 
 		// Drop scroll still easing in, so it can't push past the preset
@@ -1368,6 +1391,10 @@ namespace Camera
 	{
 		if (_baseFov != 0.0f)
 			SetFovModifier(0.0f);
+		if (_fovControlNode) {
+			_fovControlNode->local.translate.z = _baseControlZ;
+			_fovControlNode.reset();
+		}
 
 		ClearMotion();
 		_baseFov = 0.0f;
@@ -1561,26 +1588,9 @@ namespace Camera
 			return a_baseRotate;
 		}
 
-		// Its axes blended and squared up again, which holds for the small turns a re-aim makes
-		const float  t       = _heldRotateEase * _heldRotateEase * (3.0f - 2.0f * _heldRotateEase);
-		const auto   blend   = [&](const RE::NiPoint3& a_from, const RE::NiPoint3& a_to) { return a_from + (a_to - a_from) * t; };
-		RE::NiPoint3 forward = blend(ForwardAxis(_heldRotate), ForwardAxis(a_baseRotate));
-		RE::NiPoint3 right   = blend(RightAxis(_heldRotate), RightAxis(a_baseRotate));
-		forward.Unitize();
-		right = right - forward * right.Dot(forward);
-		right.Unitize();
-		const RE::NiPoint3 up = right.Cross(forward);
-
-		RE::NiMatrix3 out;
-		const auto    set = [&](int a_column, const RE::NiPoint3& a_axis) {
-			out.entry[0][a_column] = a_axis.x;
-			out.entry[1][a_column] = a_axis.y;
-			out.entry[2][a_column] = a_axis.z;
-		};
-		set(0, right);
-		set(1, forward);
-		set(2, up);
-		return out;
+		// Shortest-arc quaternion blend avoids degenerate cross products on large turns
+		const float t = _heldRotateEase * _heldRotateEase * (3.0f - 2.0f * _heldRotateEase);
+		return BlendRotation(_heldRotate, a_baseRotate, t);
 	}
 
 	void Core::Pause()
@@ -1609,14 +1619,44 @@ namespace Camera
 		_unframedRotX        = 0.0f;
 		_isFramed            = false;
 		_startedFramed       = false;
+		_framingHeld         = false;
+		_poseEasing          = false;
+		_poseLanded          = false;
+		_framedBeforeKeep    = false;
+		_keepView            = false;
+		_keepViewPending     = false;
+		_framingAdjust       = {};
+		_hasLastOut          = false;
+		_hasHeldRotate       = false;
+		_heldRotateEase      = 1.0f;
+		_sideViewPending     = false;
+		_framingSettleFrames = 0;
 		_framingProgress     = 0.0f;
 		_framingBlend        = 0.0f;
 		_framingDistance     = 0.0f;
+		_framingFacing.reset();
+		_poseFollowing       = false;
+		_poseStillFor        = 0.0f;
+		_poseRestFor         = 0.0f;
+		_partStillFor        = 0.0f;
+		_framingSpread       = 0.0f;
+		_cameraDistance      = 0.0f;
+		_headFollow          = { 0.0f, 0.0f, 0.0f };
 		_partEase            = 1.0f;
 		_handover.reset();
 		_hasFraming          = false;
+		_pendingScroll       = 0.0f;
 		_smoothScrollZoom    = 0.0f;
 		_smoothScrollFov     = 0.0f;
+		_pendingDrag         = ImVec2(0.0f, 0.0f);
+		_isDragging          = false;
+		_kbmAcceleration     = 1.0f;
+		_zoomAcceleration    = 1.0f;
+		_isZooming           = false;
+		_wasMouseSubjRot     = false;
+		_lockoutGPSubjRot    = false;
+		_turnSpeed           = 0.0f;
+		_turnCoast           = 0.0f;
 		ClearFocus();
 	}
 }

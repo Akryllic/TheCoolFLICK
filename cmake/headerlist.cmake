@@ -8,7 +8,6 @@ set(headers ${headers}
 	src/Camera/API/CinemacamAPI.h
 	src/Camera/API/SmoothCamAPI.h
 	src/Camera/API/TrueDirectionalMovementAPI.h
-	src/Camera/CameraEffects.h
 	src/Camera/Core.h
 	src/Camera/Effects.h
 	src/Camera/Manager.h

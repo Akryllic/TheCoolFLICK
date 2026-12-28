@@ -6,7 +6,7 @@ namespace
 	float WorldSceneTime()
 	{
 		static REL::Relocation<float*> time{ REL::VariantID(514188, 400333, 0x1F83244) };
-		return *time;
+		return time.get() ? *time : 0.0f;
 	}
 
 	// The geometry's downward pass runs a shape's property controllers only with this flag set
@@ -15,6 +15,87 @@ namespace
 	using Nodes            = std::vector<RE::NiPointer<RE::NiAVObject>>;
 	RE::FormID visualActor = 0;
 	float      sceneTime   = 0.0f;
+
+	// Effects already dealt with, as finished ones stay listed until the game unpauses
+	std::unordered_set<std::uint32_t> g_unlit;
+
+	// An art's refraction layer refracts a screen the menu's render doesn't fill
+	std::vector<RE::NiPointer<RE::NiAVObject>> g_hazeHidden;
+
+	// A weapon equipped over a spell leaves the spell's art on the magic node. The caster's currentSpell is set only
+	// mid-cast, so the hand's equipped object says what it holds. Art a live effect still holds there isn't stale, as one a plugin plays
+	std::vector<RE::NiPointer<RE::NiAVObject>> g_staleHidden;
+
+	// Single-lock snapshot of all magicEffects entries relevant to an actor this frame, so Update(), DetachChild(),
+	// and scenegraph traversal never execute while holding ProcessLists::magicEffectsLock
+	struct MagicEffectSnapshot
+	{
+		struct FinishedArt
+		{
+			RE::NiPointer<RE::NiAVObject> art;
+			std::uint32_t                 effectID = 0;
+		};
+
+		std::vector<FinishedArt>               finishedArts;
+		std::vector<RE::NiPointer<RE::BSTempEffect>> toUpdate;
+		Nodes                                  visualNodes;
+		Nodes                                  hazeArts;
+		std::unordered_set<RE::NiAVObject*>    liveArts;
+	};
+
+	void SnapshotMagicEffects(RE::Actor* a_actor, float a_step, bool a_menuPaused, MagicEffectSnapshot& a_out)
+	{
+		auto* const lists = RE::ProcessLists::GetSingleton();
+		if (!lists) {
+			return;
+		}
+		const auto          handle = a_actor->GetHandle();
+		RE::BSSpinLockGuard guard(lists->magicEffectsLock);
+		for (const auto& temp : lists->magicEffects) {
+			if (!temp) {
+				continue;
+			}
+			const auto type = temp->GetType();
+			if (type != RE::TEMP_EFFECT_TYPE::kRefShader && type != RE::TEMP_EFFECT_TYPE::kRefModel &&
+				type != RE::TEMP_EFFECT_TYPE::kRefDefault) {
+				continue;
+			}
+			auto* const refEffect = static_cast<RE::ReferenceEffect*>(temp.get());
+			if (refEffect->target != handle) {
+				continue;
+			}
+
+			if (type == RE::TEMP_EFFECT_TYPE::kRefModel) {
+				auto* const model = static_cast<RE::ModelReferenceEffect*>(refEffect);
+				if (model->finished) {
+					a_out.finishedArts.push_back({ model->artObject3D, model->effectID });
+				} else if (model->artObject3D) {
+					a_out.visualNodes.emplace_back(model->artObject3D.get());
+					a_out.liveArts.insert(model->artObject3D.get());
+				}
+				if (a_menuPaused && model->artObject3D) {
+					a_out.hazeArts.emplace_back(model->artObject3D.get());
+				}
+			} else if (type == RE::TEMP_EFFECT_TYPE::kRefShader) {
+				auto* const shader = static_cast<RE::ShaderReferenceEffect*>(refEffect);
+				if (shader->lastRootNode) {
+					a_out.visualNodes.emplace_back(shader->lastRootNode.get());
+				}
+				for (auto& set : shader->particleShaders) {
+					auto* prop = set.particleShaderProp.get();
+					if (auto* geom = prop ? prop->particleShaderGeometry.get() : nullptr) {
+						// a BSGeometry by single inheritance, only declared in CommonLib
+						a_out.visualNodes.emplace_back(reinterpret_cast<RE::NiAVObject*>(geom));
+					}
+				}
+			}
+
+			if (a_step > 0.0f && !refEffect->finished &&
+				!(refEffect->lifetime >= 0.0f && refEffect->age + a_step >= refEffect->lifetime)) {
+				a_out.toUpdate.push_back(temp);
+			}
+		}
+	}
 
 	// ActorMagicCaster::Update's visual steps without its cast logic, called under the paused UV-slot override
 	void UpdateCasterArt(RE::Actor* a_actor, float a_dt)
@@ -41,39 +122,6 @@ namespace
 		}
 	}
 
-	// The temp effects' own updates, which the paused world skips: a shader's membrane and particles (34913) and an art's sequences (34657).
-	// An effect about to run out is held at its age, as the engine would finish it with the world running
-	void UpdateTempEffects(RE::Actor* a_actor, float a_dt)
-	{
-		auto* const lists = RE::ProcessLists::GetSingleton();
-		if (!lists) {
-			return;
-		}
-		const auto          handle = a_actor->GetHandle();
-		RE::BSSpinLockGuard guard(lists->magicEffectsLock);
-		for (const auto& temp : lists->magicEffects) {
-			if (!temp) {
-				continue;
-			}
-			const auto type = temp->GetType();
-			if (type != RE::TEMP_EFFECT_TYPE::kRefShader && type != RE::TEMP_EFFECT_TYPE::kRefModel &&
-				type != RE::TEMP_EFFECT_TYPE::kRefDefault) {
-				continue;
-			}
-			auto* const effect = static_cast<RE::ReferenceEffect*>(temp.get());
-			if (effect->target != handle || effect->finished) {
-				continue;
-			}
-			if (effect->lifetime >= 0.0f && effect->age + a_dt >= effect->lifetime) {
-				continue;
-			}
-			effect->Update(a_dt);
-		}
-	}
-
-	// Effects already dealt with, as finished ones stay listed until the game unpauses
-	std::unordered_set<std::uint32_t> g_unlit;
-
 	// Lights a plugin attached to an effect stay lit until the game unpauses and ends it. They can be attached to the hand rather than
 	// the art, if it hadn't loaded yet, so they're found by the effect ID in their name
 	void HideLightsOf(RE::NiAVObject* a_root, const std::vector<std::string>& a_ids)
@@ -91,33 +139,21 @@ namespace
 	}
 
 	// A finished art's 3D is taken off by the world's update, which the pause stops, so each one finished in a paused menu would stay
-	// where it hung, over whatever replaced it. Taken off here instead, its effect left for the world to clear
-	void DetachFinished(RE::Actor* a_actor)
+	// where it hung, over whatever replaced it. Taken off outside magicEffectsLock, leaving the effect for the world to clear
+	void DetachFinished(RE::Actor* a_actor, const std::vector<MagicEffectSnapshot::FinishedArt>& a_finished)
 	{
-		auto* const lists = RE::ProcessLists::GetSingleton();
-		if (!lists) {
+		if (a_finished.empty()) {
 			return;
 		}
 		std::vector<std::string> ids;
-		{
-			const auto          handle = a_actor->GetHandle();
-			RE::BSSpinLockGuard guard(lists->magicEffectsLock);
-			for (const auto& temp : lists->magicEffects) {
-				if (!temp || temp->GetType() != RE::TEMP_EFFECT_TYPE::kRefModel) {
-					continue;
-				}
-				auto* const effect = static_cast<RE::ModelReferenceEffect*>(temp.get());
-				if (effect->target != handle || !effect->finished) {
-					continue;
-				}
-				auto* const art = effect->artObject3D.get();
-				if (g_unlit.insert(effect->effectID).second) {
-					ids.push_back(std::format("({})#", effect->effectID));
-					HideLightsOf(art, { ids.back() });
-				}
-				if (art && art->parent) {
-					art->parent->DetachChild(art);
-				}
+		for (const auto& entry : a_finished) {
+			auto* const art = entry.art.get();
+			if (g_unlit.insert(entry.effectID).second) {
+				ids.push_back(std::format("({})#", entry.effectID));
+				HideLightsOf(art, { ids.back() });
+			}
+			if (art && art->parent) {
+				art->parent->DetachChild(art);
 			}
 		}
 		HideLightsOf(a_actor->Get3D(false), ids);
@@ -158,70 +194,24 @@ namespace
 		}
 	}
 
-	void CollectVisuals(RE::Actor* actor, Nodes& nodes)
+	void CollectExtraVisuals(RE::Actor* a_actor, Nodes& a_nodes)
 	{
-		const auto handle = actor->GetHandle();
-		if (auto* lists = RE::ProcessLists::GetSingleton()) {
-			RE::BSSpinLockGuard guard(lists->magicEffectsLock);
-			for (const auto& temp : lists->magicEffects) {
-				if (!temp)
-					continue;
-				if (temp->GetType() == RE::TEMP_EFFECT_TYPE::kRefModel) {
-					auto* effect = static_cast<RE::ModelReferenceEffect*>(temp.get());
-					if (effect->target == handle && !effect->finished && effect->artObject3D)
-						nodes.emplace_back(effect->artObject3D.get());
-				} else if (temp->GetType() == RE::TEMP_EFFECT_TYPE::kRefShader) {
-					auto* effect = static_cast<RE::ShaderReferenceEffect*>(temp.get());
-					if (effect->target != handle)
-						continue;
-					if (effect->lastRootNode)
-						nodes.emplace_back(effect->lastRootNode.get());
-					for (auto& set : effect->particleShaders) {
-						auto* prop = set.particleShaderProp.get();
-						if (auto* geom = prop ? prop->particleShaderGeometry.get() : nullptr) {
-							// a BSGeometry by single inheritance, only declared in CommonLib
-							nodes.emplace_back(reinterpret_cast<RE::NiAVObject*>(geom));
-						}
-					}
-				}
-			}
-		}
-		CollectAnimatedWorn(actor, nodes);
-		auto* root = actor->Get3D(false);
+		CollectAnimatedWorn(a_actor, a_nodes);
+		auto* root = a_actor->Get3D(false);
 		for (const char* name : { "NPC L MagicNode [LMag]", "NPC R MagicNode [RMag]" }) {
 			auto* hand = root ? root->GetObjectByName(name) : nullptr;
 			if (auto* node = hand ? hand->AsNode() : nullptr) {
 				for (const auto& child : node->GetChildren()) {
-					if (child && child->AsNode())
-						nodes.emplace_back(child.get());
+					if (child && child->AsNode()) {
+						a_nodes.emplace_back(child.get());
+					}
 				}
 			}
 		}
 	}
 
-	// An art's refraction layer refracts a screen the menu's render doesn't fill
-	std::vector<RE::NiPointer<RE::NiAVObject>> g_hazeHidden;
-
-	void HideHaze(RE::Actor* a_actor)
+	void HideHaze(const Nodes& a_arts)
 	{
-		auto* const lists = RE::ProcessLists::GetSingleton();
-		if (!lists) {
-			return;
-		}
-		Nodes arts;
-		{
-			const auto          handle = a_actor->GetHandle();
-			RE::BSSpinLockGuard guard(lists->magicEffectsLock);
-			for (auto& ptr : lists->magicEffects) {
-				auto* const temp = ptr.get();
-				if (temp && temp->GetType() == RE::TEMP_EFFECT_TYPE::kRefModel) {
-					auto* const m = static_cast<RE::ModelReferenceEffect*>(temp);
-					if (m->target == handle && m->artObject3D) {
-						arts.emplace_back(m->artObject3D.get());
-					}
-				}
-			}
-		}
 		const auto walk = [&](auto&& a_self, RE::NiAVObject* a_object) -> void {
 			if (!a_object) {
 				return;
@@ -245,7 +235,7 @@ namespace
 				}
 			}
 		};
-		for (const auto& art : arts) {
+		for (const auto& art : a_arts) {
 			walk(walk, art.get());
 		}
 	}
@@ -260,44 +250,6 @@ namespace
 		g_hazeHidden.clear();
 	}
 
-	// A weapon equipped over a spell leaves the spell's art on the magic node. The caster's currentSpell is set only
-	// mid-cast, so the hand's equipped object says what it holds. Art a live effect still holds there isn't stale, as one a plugin plays
-	std::vector<RE::NiPointer<RE::NiAVObject>> g_staleHidden;
-
-	void HideStaleHandArt(RE::Actor* a_actor)
-	{
-		std::unordered_set<RE::NiAVObject*> live;
-		if (auto* const lists = RE::ProcessLists::GetSingleton()) {
-			const auto          handle = a_actor->GetHandle();
-			RE::BSSpinLockGuard guard(lists->magicEffectsLock);
-			for (const auto& temp : lists->magicEffects) {
-				if (temp && temp->GetType() == RE::TEMP_EFFECT_TYPE::kRefModel) {
-					auto* const effect = static_cast<RE::ModelReferenceEffect*>(temp.get());
-					if (effect->target == handle && !effect->finished && effect->artObject3D) {
-						live.insert(effect->artObject3D.get());
-					}
-				}
-			}
-		}
-		for (const auto source : { RE::MagicSystem::CastingSource::kLeftHand, RE::MagicSystem::CastingSource::kRightHand }) {
-			const bool  left       = source == RE::MagicSystem::CastingSource::kLeftHand;
-			auto* const caster     = static_cast<RE::ActorMagicCaster*>(a_actor->GetMagicCaster(source));
-			auto* const held       = a_actor->GetEquippedObject(left);
-			const bool  heldWeapon = held && !held->Is(RE::FormType::Spell) && !held->Is(RE::FormType::Scroll);
-			if (!caster || !caster->magicNode || !heldWeapon) {
-				continue;
-			}
-			if (auto* const node = caster->magicNode->AsNode()) {
-				for (auto& child : node->GetChildren()) {
-					if (child && !child->GetAppCulled() && !live.contains(child.get())) {
-						child->SetAppCulled(true);
-						g_staleHidden.emplace_back(child);
-					}
-				}
-			}
-		}
-	}
-
 	void ShowStaleHandArt()
 	{
 		for (auto& o : g_staleHidden) {
@@ -308,6 +260,48 @@ namespace
 		g_staleHidden.clear();
 	}
 
+	// Reconcile stale hand art without un-culling and re-culling every frame
+	void SyncStaleHandArt(RE::Actor* a_actor, const std::unordered_set<RE::NiAVObject*>& a_live)
+	{
+		std::unordered_set<RE::NiAVObject*> desired;
+		for (const auto source : { RE::MagicSystem::CastingSource::kLeftHand, RE::MagicSystem::CastingSource::kRightHand }) {
+			const bool  left       = source == RE::MagicSystem::CastingSource::kLeftHand;
+			auto* const caster     = static_cast<RE::ActorMagicCaster*>(a_actor->GetMagicCaster(source));
+			auto* const held       = a_actor->GetEquippedObject(left);
+			const bool  heldWeapon = held && !held->Is(RE::FormType::Spell) && !held->Is(RE::FormType::Scroll);
+			if (!caster || !caster->magicNode || !heldWeapon) {
+				continue;
+			}
+			if (auto* const node = caster->magicNode->AsNode()) {
+				for (auto& child : node->GetChildren()) {
+					if (child && !a_live.contains(child.get())) {
+						desired.insert(child.get());
+					}
+				}
+			}
+		}
+
+		// Restore nodes that are no longer stale, keeping already-culled ones hidden
+		std::unordered_set<RE::NiAVObject*> alreadyHidden;
+		std::erase_if(g_staleHidden, [&](RE::NiPointer<RE::NiAVObject>& a_obj) {
+			if (!a_obj) {
+				return true;
+			}
+			if (!desired.contains(a_obj.get())) {
+				a_obj->SetAppCulled(false);
+				return true;
+			}
+			alreadyHidden.insert(a_obj.get());
+			return false;
+		});
+
+		for (auto* obj : desired) {
+			if (!alreadyHidden.contains(obj) && !obj->GetAppCulled()) {
+				obj->SetAppCulled(true);
+				g_staleHidden.emplace_back(obj);
+			}
+		}
+	}
 }
 
 namespace Effects
@@ -324,14 +318,23 @@ namespace Effects
 			sceneTime   = WorldSceneTime();
 			visualActor = actor->GetFormID();
 		}
-		const float step = std::clamp(dt, 0.0f, 0.05f);
+		const float step = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.05f) : 0.0f;
 		sceneTime += step;
-		DetachFinished(actor);
-		Nodes nodes;
-		CollectVisuals(actor, nodes);
+
+		MagicEffectSnapshot snapshot;
+		SnapshotMagicEffects(actor, step, menuPaused, snapshot);
+
+		DetachFinished(actor, snapshot.finishedArts);
+		CollectExtraVisuals(actor, snapshot.visualNodes);
+
 		std::unordered_set<RE::NiAVObject*> roots;
-		for (const auto& node : nodes)
-			roots.insert(node.get());
+		roots.reserve(snapshot.visualNodes.size());
+		for (const auto& node : snapshot.visualNodes) {
+			if (node) {
+				roots.insert(node.get());
+			}
+		}
+
 		RE::NiUpdateData data{};
 		data.time  = sceneTime;
 		data.flags = RE::NiUpdateData::Flag::kDirty;
@@ -347,7 +350,14 @@ namespace Effects
 			auto&               flipMode = RE::BSShaderManager::State::GetSingleton().textureTransformFlipMode;
 			const VisibleUVSlot restore{ flipMode, std::exchange(flipMode, 0u) };
 			if (step > 0.0f) {
-				UpdateTempEffects(actor, step);
+				for (const auto& temp : snapshot.toUpdate) {
+					if (temp) {
+						auto* const effect = static_cast<RE::ReferenceEffect*>(temp.get());
+						if (!effect->finished) {
+							effect->Update(step);
+						}
+					}
+				}
 			}
 			for (auto* node : roots) {
 				auto* ancestor = node->parent;
@@ -359,12 +369,12 @@ namespace Effects
 			if (step > 0.0f)
 				UpdateCasterArt(actor, step);
 		}
-		ShowStaleHandArt();
 		if (menuPaused) {
-			HideHaze(actor);
-			HideStaleHandArt(actor);
+			HideHaze(snapshot.hazeArts);
+			SyncStaleHandArt(actor, snapshot.liveArts);
 		} else {
 			ShowHaze();
+			ShowStaleHandArt();
 		}
 	}
 
@@ -375,5 +385,4 @@ namespace Effects
 		g_unlit.clear();
 		visualActor = 0;
 	}
-
 }

@@ -26,10 +26,18 @@ namespace Physics
 			return site.address();
 		}
 
+		// Verify the patch site still begins with a 5-byte relative CALL (0xE8) before reading or replacing it
+		bool IsRelativeCall(std::uintptr_t a_site)
+		{
+			return a_site != 0 && *reinterpret_cast<const std::uint8_t*>(a_site) == 0xE8;
+		}
+
 		// Where the call goes now, which changes with each hook on it
 		std::uintptr_t CallTarget()
 		{
 			const auto site = CallSite();
+			if (!IsRelativeCall(site))
+				return 0;
 			return site + 5 + *reinterpret_cast<const std::int32_t*>(site + 1);
 		}
 
@@ -43,10 +51,29 @@ namespace Physics
 			float               delta      = 0.0f;
 			std::optional<bool> sheathed;
 		};
-		std::optional<Saved> g_saved;
+		thread_local std::optional<Saved> g_saved;
+		thread_local int                  g_outerDepth = 0;
 
-		std::uintptr_t g_innerTarget = 0;
-		bool           g_fsmpActive  = false;  // both hooks are on, with FSMP's between them
+		std::uintptr_t    g_innerTarget = 0;
+		std::atomic<bool> g_fsmpActive{ false };  // both hooks are on, with FSMP's between them
+
+		void RestoreSaved(RE::Main* a_main)
+		{
+			if (!g_saved)
+				return;
+
+			if (g_saved->unpaused) {
+				if (auto ui = RE::UI::GetSingleton())
+					ui->numPausesGame = g_saved->pauses;
+				if (auto timer = RE::BSTimer::GetSingleton())
+					timer->delta = g_saved->delta;
+				if (a_main)
+					a_main->GetRuntimeData().freezeTime = g_saved->freezeTime;
+			}
+			if (auto camera = RE::PlayerCamera::GetSingleton(); camera && g_saved->sheathed)
+				camera->GetRuntimeData2().isWeapSheathed = *g_saved->sheathed;
+			g_saved.reset();
+		}
 
 		struct Inner
 		{
@@ -54,10 +81,16 @@ namespace Physics
 			{
 				func(a_main);
 
+				// Single atomic fast-path when FSMP integration is inactive or no camera session is active
+				if (!g_fsmpActive.load(std::memory_order_relaxed) || !MANAGER(Camera)->HasActiveSession())
+					return;
+				if (g_outerDepth != 1 || g_saved.has_value())
+					return;
+
 				auto ui     = RE::UI::GetSingleton();
 				auto timer  = RE::BSTimer::GetSingleton();
 				auto camera = RE::PlayerCamera::GetSingleton();
-				if (!g_fsmpActive || !ui || !timer)
+				if (!a_main || !ui || !timer)
 					return;
 
 				const bool paused = IsWanted(ui, a_main);
@@ -90,21 +123,20 @@ namespace Physics
 		{
 			static void thunk(RE::Main* a_main)
 			{
+				struct RestoreGuard
+				{
+					RE::Main* main;
+					~RestoreGuard()
+					{
+						if (g_outerDepth == 1)
+							RestoreSaved(main);
+						--g_outerDepth;
+					}
+				};
+
+				++g_outerDepth;
+				RestoreGuard guard{ a_main };
 				func(a_main);
-
-				if (!g_saved)
-					return;
-
-				if (g_saved->unpaused) {
-					if (auto ui = RE::UI::GetSingleton())
-						ui->numPausesGame = g_saved->pauses;
-					if (auto timer = RE::BSTimer::GetSingleton())
-						timer->delta = g_saved->delta;
-					a_main->GetRuntimeData().freezeTime = g_saved->freezeTime;
-				}
-				if (auto camera = RE::PlayerCamera::GetSingleton(); camera && g_saved->sheathed)
-					camera->GetRuntimeData2().isWeapSheathed = *g_saved->sheathed;
-				g_saved.reset();
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -116,52 +148,87 @@ namespace Physics
 		using MenuSource = RE::BSTEventSource<RE::MenuOpenCloseEvent>;
 		using MenuSink   = RE::BSTEventSink<RE::MenuOpenCloseEvent>;
 
-		std::uintptr_t g_cbpcBase    = 0;
-		std::size_t    g_cbpcSize    = 0;
-		bool           g_cbpcRunning = false;  // CBPC has been told RaceMenu is open
+		std::uintptr_t    g_cbpcBase = 0;
+		std::size_t       g_cbpcSize = 0;
+		MenuSink*         g_cbpcSink = nullptr;
+		std::atomic<bool> g_cbpcRunning{ false };  // CBPC has been told RaceMenu is open
+		std::atomic<bool> g_cbpcTaskQueued{ false };
 
-		// CBPC's sink is the one whose code lives in its DLL
+		// CBPC's sink is the one whose code lives in its DLL. Runs on the main thread, never under frameLock.
 		MenuSink* FindCbpcSink(MenuSource* a_source)
 		{
+			if (!a_source)
+				return nullptr;
+			if (g_cbpcSink)
+				return g_cbpcSink;
 			RE::BSSpinLockGuard locker(a_source->lock);
 			for (auto sink : a_source->sinks) {
 				const auto vtable = sink ? *reinterpret_cast<std::uintptr_t*>(sink) : 0;
-				if (vtable >= g_cbpcBase && vtable < g_cbpcBase + g_cbpcSize)
+				if (vtable >= g_cbpcBase && vtable < g_cbpcBase + g_cbpcSize) {
+					g_cbpcSink = sink;
 					return sink;
+				}
 			}
 			return nullptr;
 		}
 
-		void TellCbpc(RE::UI* a_ui, bool a_raceMenuOpen)
+		void SyncCbpcOnMainThread()
 		{
-			auto source = static_cast<MenuSource*>(a_ui);
-			auto sink   = FindCbpcSink(source);
+			g_cbpcTaskQueued.store(false, std::memory_order_release);
+
+			auto* ui   = RE::UI::GetSingleton();
+			auto* main = RE::Main::GetSingleton();
+			if (!g_cbpcBase || !ui || !main)
+				return;
+
+			// The real RaceMenu runs CBPC itself, and its own close will stop CBPC cleanly
+			if (ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME)) {
+				g_cbpcRunning.store(false, std::memory_order_relaxed);
+				return;
+			}
+
+			const bool wanted  = IsWanted(ui, main);
+			const bool running = g_cbpcRunning.load(std::memory_order_relaxed);
+			if (wanted == running)
+				return;
+
+			auto* source = static_cast<MenuSource*>(ui);
+			auto* sink   = FindCbpcSink(source);
 			if (!sink)
 				return;
 
 			RE::MenuOpenCloseEvent event{};
 			event.menuName = RE::RaceSexMenu::MENU_NAME;
-			event.opening  = a_raceMenuOpen;
+			event.opening  = wanted;
 			sink->ProcessEvent(&event, source);
 
-			g_cbpcRunning = a_raceMenuOpen;
+			g_cbpcRunning.store(wanted, std::memory_order_relaxed);
 		}
 	}
 
 	void OnPostLoad()
 	{
 		if (GetModuleHandleW(L"hdtSMP64.dll")) {
-			stl::write_thunk_call<Inner>(CallSite());
-			g_innerTarget = CallTarget();
+			const auto site = CallSite();
+			if (IsRelativeCall(site)) {
+				stl::write_thunk_call<Inner>(site);
+				g_innerTarget = CallTarget();
+			} else {
+				logger::warn("FSMP frame call site does not start with 0xE8; skipping FSMP pause hook");
+			}
 		}
 
 		if (const auto module = GetModuleHandleW(L"cbp.dll")) {
 			const auto base = reinterpret_cast<std::uintptr_t>(module);
 			const auto dos  = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-			const auto nt   = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-			g_cbpcBase      = base;
-			g_cbpcSize      = nt->OptionalHeader.SizeOfImage;
-			logger::info("CBPC found, so its physics run in paused camera sessions that ask for them");
+			if (dos && dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0) {
+				const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+				if (nt && nt->Signature == IMAGE_NT_SIGNATURE) {
+					g_cbpcBase = base;
+					g_cbpcSize = nt->OptionalHeader.SizeOfImage;
+					logger::info("CBPC found, so its physics run in paused camera sessions that ask for them");
+				}
+			}
 		}
 	}
 
@@ -170,30 +237,58 @@ namespace Physics
 		if (!g_innerTarget)
 			return;
 
+		const auto site = CallSite();
+		if (!IsRelativeCall(site)) {
+			logger::warn("FSMP frame call site changed to non-CALL instruction; skipping outer hook");
+			return;
+		}
+
 		// Nothing hooked the call after the inner hook, so FSMP isn't between them and there's nothing to do
 		if (CallTarget() == g_innerTarget) {
 			logger::info("FSMP didn't hook its frame call after FUCK, so its physics stay paused with the game");
 			return;
 		}
 
-		stl::write_thunk_call<Outer>(CallSite());
-		g_fsmpActive = true;
+		stl::write_thunk_call<Outer>(site);
+		g_fsmpActive.store(true, std::memory_order_release);
 		logger::info("FSMP found, so its physics run in paused camera sessions that ask for them");
 	}
 
 	void OnFrame()
 	{
-		auto ui   = RE::UI::GetSingleton();
-		auto main = RE::Main::GetSingleton();
-		if (!g_cbpcBase || !ui || !main)
+		if (!g_cbpcBase)
 			return;
 
-		// The real RaceMenu runs CBPC already, and its own close tells CBPC it's gone
-		if (ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME))
+		// Idle fast-path: skip UI/Main lookups when CBPC is neither running nor requested
+		const bool running = g_cbpcRunning.load(std::memory_order_relaxed);
+		if (!running && !MANAGER(Camera)->RunsPhysics())
 			return;
+
+		auto* ui   = RE::UI::GetSingleton();
+		auto* main = RE::Main::GetSingleton();
+		if (!ui || !main)
+			return;
+
+		if (ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME)) {
+			g_cbpcRunning.store(false, std::memory_order_relaxed);
+			return;
+		}
 
 		const bool wanted = IsWanted(ui, main);
-		if (wanted != g_cbpcRunning)
-			TellCbpc(ui, wanted);
+		if (wanted != running && !g_cbpcTaskQueued.exchange(true, std::memory_order_acq_rel)) {
+			// Dispatch off the render thread so MenuOpenCloseEvent::lock is never acquired under frameLock
+			if (auto* task = SKSE::GetTaskInterface()) {
+				task->AddTask([]() { SyncCbpcOnMainThread(); });
+			} else {
+				g_cbpcTaskQueued.store(false, std::memory_order_release);
+			}
+		}
+	}
+
+	void OnPreLoadGame()
+	{
+		g_cbpcRunning.store(false, std::memory_order_relaxed);
+		g_cbpcTaskQueued.store(false, std::memory_order_release);
+		g_cbpcSink = nullptr;
 	}
 }

@@ -1,5 +1,4 @@
 set(sources ${sources}
-	src/Camera/CameraEffects.cpp
 	src/Camera/Core.cpp
 	src/Camera/Effects.cpp
 	src/Camera/Manager.cpp

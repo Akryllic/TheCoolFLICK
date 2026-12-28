@@ -189,10 +189,10 @@ namespace Camera
 
 		// The FOV the last frame was drawn at, which the view frustum is built for till the game's next camera update. Noted each frame, so
 		// a session beginning before then (one swapped for another) measures its framing against the frustum as it is
-		static void NoteDrawnFov() { s_drawnFov = GetScreenFov(); }
+		static void NoteDrawnFov() { s_drawnFov.store(GetScreenFov(), std::memory_order_relaxed); }
 
 	private:
-		static inline float s_drawnFov = 0.0f;
+		static inline std::atomic<float> s_drawnFov{ 0.0f };
 
 		struct SpeedScales
 		{
@@ -244,6 +244,7 @@ namespace Camera
 		void         CaptureBaseFov();
 		void         ClearMotion();
 		void         ClampPitch();
+		void         ClampFovOffset();
 
 		float         GetFovScale() const;
 		float         GetDistanceScale();
@@ -278,10 +279,10 @@ namespace Camera
 		float        _targetCamRoll   = 0.0f;
 		float        _targetFovOffset = 0.0f;
 
-		float  _baseFov      = 0.0f;     // the FOV on screen as the session began
-		float  _baseModifier = 0.0f;     // the game's FOV modifier then, restored on reset
-		float  _baseControlZ = 0.0f;     // and its camera's FOV control
-		float* _fovControl   = nullptr;  // which control that is, the first or third-person camera's, as a switch between them mid-session leaves the other's to put back
+		float                      _baseFov      = 0.0f;  // the FOV on screen as the session began
+		float                      _baseModifier = 0.0f;  // the game's FOV modifier then, restored on reset
+		float                      _baseControlZ = 0.0f;  // and its camera's FOV control
+		RE::NiPointer<RE::NiNode>  _fovControlNode;       // ref-counted FOV control node so it cannot dangle across state changes or loads
 
 		float _startFovOffset   = 0.0f;  // where the FOV starts (SetStartFov), from the player's
 		float _appliedFovOffset = 0.0f;  // the FOV offset last given to the game, which the view in use is at

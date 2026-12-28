@@ -9,6 +9,8 @@ namespace Camera::Maths
 	// Framerate independent lerp factor
 	inline float SmoothFactor(float a_speed, float a_dt)
 	{
+		if (!std::isfinite(a_dt) || a_dt <= 0.0f)
+			return 0.0f;
 		return 1.0f - std::exp(-a_speed * a_dt);
 	}
 
@@ -29,7 +31,9 @@ namespace Camera::Maths
 
 	inline float FovScale(float a_baseFov, float a_fov)
 	{
-		float scale = TanHalf(ClampFov(a_fov)) / TanHalf(a_baseFov);
+		const float base  = std::isfinite(a_baseFov) ? ClampFov(a_baseFov) : 65.0f;
+		const float curr  = std::isfinite(a_fov) ? ClampFov(a_fov) : base;
+		const float scale = TanHalf(curr) / TanHalf(base);
 		return std::clamp(scale, 0.1f, 10.0f);
 	}
 
@@ -171,20 +175,31 @@ namespace Camera::Maths
 	{
 		auto toQuat = [](const RE::NiMatrix3& m) {
 			const auto&          e = m.entry;
-			std::array<float, 4> q{};  // w, x, y, z
+			std::array<float, 4> q{ 1.0f, 0.0f, 0.0f, 0.0f };  // w, x, y, z
 			const float          trace = e[0][0] + e[1][1] + e[2][2];
 			if (trace > 0.0f) {
-				const float s = std::sqrt(trace + 1.0f) * 2.0f;
-				q = { 0.25f * s, (e[2][1] - e[1][2]) / s, (e[0][2] - e[2][0]) / s, (e[1][0] - e[0][1]) / s };
+				const float s = std::sqrt(std::max(trace + 1.0f, 0.0f)) * 2.0f;
+				if (s > 1e-6f)
+					q = { 0.25f * s, (e[2][1] - e[1][2]) / s, (e[0][2] - e[2][0]) / s, (e[1][0] - e[0][1]) / s };
 			} else if (e[0][0] > e[1][1] && e[0][0] > e[2][2]) {
-				const float s = std::sqrt(1.0f + e[0][0] - e[1][1] - e[2][2]) * 2.0f;
-				q = { (e[2][1] - e[1][2]) / s, 0.25f * s, (e[0][1] + e[1][0]) / s, (e[0][2] + e[2][0]) / s };
+				const float s = std::sqrt(std::max(1.0f + e[0][0] - e[1][1] - e[2][2], 0.0f)) * 2.0f;
+				if (s > 1e-6f)
+					q = { (e[2][1] - e[1][2]) / s, 0.25f * s, (e[0][1] + e[1][0]) / s, (e[0][2] + e[2][0]) / s };
 			} else if (e[1][1] > e[2][2]) {
-				const float s = std::sqrt(1.0f + e[1][1] - e[0][0] - e[2][2]) * 2.0f;
-				q = { (e[0][2] - e[2][0]) / s, (e[0][1] + e[1][0]) / s, 0.25f * s, (e[1][2] + e[2][1]) / s };
+				const float s = std::sqrt(std::max(1.0f + e[1][1] - e[0][0] - e[2][2], 0.0f)) * 2.0f;
+				if (s > 1e-6f)
+					q = { (e[0][2] - e[2][0]) / s, (e[0][1] + e[1][0]) / s, 0.25f * s, (e[1][2] + e[2][1]) / s };
 			} else {
-				const float s = std::sqrt(1.0f + e[2][2] - e[0][0] - e[1][1]) * 2.0f;
-				q = { (e[1][0] - e[0][1]) / s, (e[0][2] + e[2][0]) / s, (e[1][2] + e[2][1]) / s, 0.25f * s };
+				const float s = std::sqrt(std::max(1.0f + e[2][2] - e[0][0] - e[1][1], 0.0f)) * 2.0f;
+				if (s > 1e-6f)
+					q = { (e[1][0] - e[0][1]) / s, (e[0][2] + e[2][0]) / s, (e[1][2] + e[2][1]) / s, 0.25f * s };
+			}
+			const float n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+			if (n > 1e-6f) {
+				for (float& c : q)
+					c /= n;
+			} else {
+				q = { 1.0f, 0.0f, 0.0f, 0.0f };
 			}
 			return q;
 		};
@@ -404,12 +419,13 @@ namespace Camera::Maths
 
 	inline float ApplyDeadzone(float a_value, float a_deadzone)
 	{
-		float magnitude = std::abs(a_value);
-		if (magnitude < a_deadzone)
+		const float dz        = std::clamp(std::isfinite(a_deadzone) ? a_deadzone : 0.25f, 0.0f, 0.95f);
+		const float magnitude = std::abs(a_value);
+		if (magnitude < dz)
 			return 0.0f;
 
-		float normalized = (magnitude - a_deadzone) / (1.0f - a_deadzone);
-		float curved     = normalized * normalized;
+		const float normalized = std::clamp((magnitude - dz) / (1.0f - dz), 0.0f, 1.0f);
+		const float curved     = normalized * normalized;
 		return a_value < 0.0f ? -curved : curved;
 	}
 }

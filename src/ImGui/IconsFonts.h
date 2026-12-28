@@ -81,15 +81,16 @@ namespace IconFont
 	private:
 		struct FontSet
 		{
-			ImFont* large{ nullptr };
-			ImFont* regular{ nullptr };
-			ImFont* light{ nullptr };
-			ImFont* bold{ nullptr };
-			ImFont* gameIcons{ nullptr };
+			ImFont*                                  large{ nullptr };
+			ImFont*                                  regular{ nullptr };
+			ImFont*                                  light{ nullptr };
+			ImFont*                                  bold{ nullptr };
+			ImFont*                                  gameIcons{ nullptr };
+			std::unordered_map<const ImFont*, float> capMiddles;  // per-context cap metrics so primary reloads preserve VR HUD
 		};
 
 		const FontSet& CurrentFontSet() const;
-		ImFont*        LoadFontIconSet(float a_fontSize, float a_iconSize, const ImVector<ImWchar>& a_ranges, const std::string& a_resolvedFontPath, const std::string& a_iconPath, const void* a_iconMetrics, GameFonts::Face a_face = GameFonts::Face::kMedium, IconSet a_icons = IconSet::kFontAwesome) const;
+		ImFont*        LoadFontIconSet(float a_fontSize, float a_iconSize, const ImVector<ImWchar>& a_ranges, const std::string& a_resolvedFontPath, const std::string& a_iconPath, const void* a_iconMetrics, std::unordered_map<const ImFont*, float>& a_capMiddles, GameFonts::Face a_face = GameFonts::Face::kMedium, IconSet a_icons = IconSet::kFontAwesome) const;
 		void           RebuildFontAtlas(bool a_isPrimaryContext);
 
 		std::string ResolveFontPath(const std::string& a_filename) const;
@@ -111,8 +112,6 @@ namespace IconFont
 
 		FontSet                         _primaryFonts;
 		Map<ImGuiContext*, FontSet>     _contextFonts;
-
-		mutable std::unordered_map<const ImFont*, float> _capMiddles;  // each font loaded's, see GetCapMiddle()
 
 		IconTexture _stepperRight{ L"StepperRight"sv };
 		IconTexture _checkbox{ L"Checkbox"sv };

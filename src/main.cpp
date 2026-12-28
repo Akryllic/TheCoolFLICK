@@ -55,7 +55,7 @@ void OnInit(SKSE::MessagingInterface::Message* a_msg)
 
 		Translation::Manager::GetSingleton()->BuildTranslationMap();
 		Console::Install();
-		ItemPreview::Install();
+		ItemPreview::InstallMenuHooks();
 		Camera::Manager::InstallLateHooks();
 		Physics::OnDataLoaded();
 		ImGui::Styles::GetSingleton()->OnStyleRefresh();

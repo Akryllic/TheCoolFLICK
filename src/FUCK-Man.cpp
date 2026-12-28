@@ -95,22 +95,16 @@ void FUCKMan::UnregisterWindow(FUCK::IWindow* a_window)
 	if (!a_window)
 		return;
 
-	// Out of the snapshot straight away so EnumerateHUDWidgets() never sees it after return
-	{
-		std::lock_guard lock(_snapshotLock);
-		std::erase(_windowSnapshot, a_window);
-	}
+	// Acquire frameLock FIRST (matching frameLock -> _pendingLock / _snapshotLock order)
+	// so FlushPendingRegistrations() cannot interleave and re-add a_window to _windowSnapshot
+	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
 
-	// Cancel any queued registration for this pointer before synchronizing with active draws
 	{
 		std::lock_guard lock(_pendingLock);
 		std::erase_if(_pendingCommands, [a_window](const PendingCommand& a_cmd) {
 			return a_cmd.window == a_window;
 		});
 	}
-
-	// Serialize with Draw() and ProcessInputQueue() so the pointer is never dereferenced after return
-	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
 
 	auto it = std::find_if(_windows.begin(), _windows.end(), [a_window](const WindowEntry& a_entry) {
 		return a_entry.window == a_window && !a_entry.removed;
@@ -137,6 +131,12 @@ void FUCKMan::UnregisterWindow(FUCK::IWindow* a_window)
 			_windows.erase(it);
 		}
 	}
+
+	// Remove from _windowSnapshot while still under frameLock so EnumerateHUDWidgets() never sees a freed pointer
+	{
+		std::lock_guard lock(_snapshotLock);
+		std::erase(_windowSnapshot, a_window);
+	}
 }
 
 // Queued with registrations, so it's safe from any thread and the rebuild includes tools registered alongside it
@@ -158,6 +158,10 @@ void FUCKMan::CompactRemovedWindows()
 
 void FUCKMan::FlushPendingRegistrations()
 {
+	// Never mutate or reallocate _windows / _tools while an outer loop is iterating either vector
+	if (_windowIterDepth > 0 || _toolIterDepth > 0)
+		return;
+
 	CompactRemovedWindows();
 
 	if (!_hasPendingCommands.load(std::memory_order_acquire))
@@ -320,14 +324,15 @@ FUCKMan::FrameUIContext FUCKMan::QueryFrameUIContext() const
 		// Fast path: during normal gameplay only HUDMenu sits on the stack
 		const auto stackSize = ui->menuStack.size();
 		if (stackSize > 0 && !(stackSize == 1 && ui->IsMenuOpen(RE::HUDMenu::MENU_NAME))) {
-			static const auto kCloseOnOpenFixed = []() {
-				std::array<RE::BSFixedString, s_closeOnOpen.size()> arr;
+			// Heap-allocated so BSFixedString destructors never touch BSStringPool during DLL_PROCESS_DETACH
+			static const auto* kCloseOnOpenFixed = []() {
+				auto* arr = new std::array<RE::BSFixedString, s_closeOnOpen.size()>();
 				for (std::size_t i = 0; i < s_closeOnOpen.size(); ++i)
-					arr[i] = s_closeOnOpen[i];
+					(*arr)[i] = s_closeOnOpen[i];
 				return arr;
 			}();
-			for (const auto& m : kCloseOnOpenFixed) {
-				if (ui->IsMenuOpen(m)) {
+			for (const auto& m : *kCloseOnOpenFixed) {
+				if (const auto it = ui->menuMap.find(m); it != ui->menuMap.end() && it->second.menu && it->second.menu->OnStack()) {
 					ctx.closeOnOpenMenuOpen = true;
 					break;
 				}
@@ -785,12 +790,14 @@ bool FUCKMan::ProcessAsyncInput(const RE::InputEvent* const* a_event)
 
 	if (!consumed) {
 		// Background Tool Input
+		++_toolIterDepth;
 		for (auto* tool : _tools) {
 			if (tool != _activeTool && tool->OnAsyncInput(a_event)) {
 				consumed = true;
 				break;
 			}
 		}
+		--_toolIterDepth;
 	}
 
 	if (!consumed) {
@@ -1476,12 +1483,14 @@ void FUCKMan::DrawOverlays(const LayoutMetrics& a_m, const FrameUIContext& a_ctx
 				_activeTool->RenderOverlay();
 			}
 
+			++_toolIterDepth;
 			for (auto* tool : _tools) {
 				if (tool != _activeTool) {
 					_currentRenderingPlugin = tool->PluginName();
 					tool->RenderOverlay();
 				}
 			}
+			--_toolIterDepth;
 		}
 
 		++_windowIterDepth;

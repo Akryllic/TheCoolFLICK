@@ -460,6 +460,7 @@ private:
 	std::vector<WindowListenerEntry>   _windowListeners;
 
 	std::vector<FUCK::ITool*>    _tools;
+	int                          _toolIterDepth   = 0;
 	std::vector<WindowEntry>     _windows;
 	int                          _windowIterDepth = 0;
 	std::atomic<bool>            _anyWindowWasOpen{ false };

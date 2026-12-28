@@ -148,11 +148,12 @@ namespace Physics
 		using MenuSource = RE::BSTEventSource<RE::MenuOpenCloseEvent>;
 		using MenuSink   = RE::BSTEventSink<RE::MenuOpenCloseEvent>;
 
-		std::uintptr_t    g_cbpcBase = 0;
-		std::size_t       g_cbpcSize = 0;
-		MenuSink*         g_cbpcSink = nullptr;
-		std::atomic<bool> g_cbpcRunning{ false };  // CBPC has been told RaceMenu is open
-		std::atomic<bool> g_cbpcTaskQueued{ false };
+		std::uintptr_t             g_cbpcBase = 0;
+		std::size_t                g_cbpcSize = 0;
+		MenuSink*                  g_cbpcSink = nullptr;
+		std::atomic<bool>          g_cbpcRunning{ false };  // CBPC has been told RaceMenu is open
+		std::atomic<bool>          g_cbpcTaskQueued{ false };
+		std::atomic<std::uint64_t> g_loadGen{ 0 };
 
 		// CBPC's sink is the one whose code lives in its DLL. Runs on the main thread, never under frameLock.
 		MenuSink* FindCbpcSink(MenuSource* a_source)
@@ -172,9 +173,12 @@ namespace Physics
 			return nullptr;
 		}
 
-		void SyncCbpcOnMainThread()
+		void SyncCbpcOnMainThread(std::uint64_t a_gen)
 		{
 			g_cbpcTaskQueued.store(false, std::memory_order_release);
+
+			if (g_loadGen.load(std::memory_order_acquire) != a_gen)
+				return;
 
 			auto* ui   = RE::UI::GetSingleton();
 			auto* main = RE::Main::GetSingleton();
@@ -277,8 +281,9 @@ namespace Physics
 		const bool wanted = IsWanted(ui, main);
 		if (wanted != running && !g_cbpcTaskQueued.exchange(true, std::memory_order_acq_rel)) {
 			// Dispatch off the render thread so MenuOpenCloseEvent::lock is never acquired under frameLock
+			const auto gen = g_loadGen.load(std::memory_order_acquire);
 			if (auto* task = SKSE::GetTaskInterface()) {
-				task->AddTask([]() { SyncCbpcOnMainThread(); });
+				task->AddTask([gen]() { SyncCbpcOnMainThread(gen); });
 			} else {
 				g_cbpcTaskQueued.store(false, std::memory_order_release);
 			}
@@ -287,8 +292,23 @@ namespace Physics
 
 	void OnPreLoadGame()
 	{
-		g_cbpcRunning.store(false, std::memory_order_relaxed);
+		g_loadGen.fetch_add(1, std::memory_order_acq_rel);
 		g_cbpcTaskQueued.store(false, std::memory_order_release);
+
+		// Close CBPC's synthetic RaceMenu state before dropping the cached sink so CBPC
+		// does not stay stuck in RaceMenu mode across the save load
+		if (g_cbpcRunning.exchange(false, std::memory_order_acq_rel) && g_cbpcBase) {
+			if (auto* ui = RE::UI::GetSingleton(); ui && !ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME)) {
+				auto* source = static_cast<MenuSource*>(ui);
+				if (auto* sink = FindCbpcSink(source)) {
+					RE::MenuOpenCloseEvent event{};
+					event.menuName = RE::RaceSexMenu::MENU_NAME;
+					event.opening  = false;
+					sink->ProcessEvent(&event, source);
+				}
+			}
+		}
+
 		g_cbpcSink = nullptr;
 	}
 }

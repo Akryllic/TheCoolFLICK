@@ -61,14 +61,49 @@ namespace ImGui
 		{
 			auto add = [&](auto* v) {
 				using T = std::remove_pointer_t<decltype(v)>;
-				double next = static_cast<double>(*v) + static_cast<double>(delta);
-				if constexpr (std::is_integral_v<T>) {
-					next = std::clamp(
-						std::round(next),
-						static_cast<double>(std::numeric_limits<T>::lowest()),
-						static_cast<double>(std::numeric_limits<T>::max()));
+				T out{};
+				if constexpr (std::is_same_v<T, std::int64_t>) {
+					const double     d        = std::round(static_cast<double>(delta));
+					constexpr double kMaxStep = 9223372036854774784.0;  // largest double strictly below 2^63
+					out                       = *v;
+					if (d >= kMaxStep) {
+						out = std::numeric_limits<std::int64_t>::max();
+					} else if (d <= -kMaxStep) {
+						out = std::numeric_limits<std::int64_t>::lowest();
+					} else {
+						const auto step = static_cast<std::int64_t>(d);
+						if (step > 0 && out > std::numeric_limits<std::int64_t>::max() - step)
+							out = std::numeric_limits<std::int64_t>::max();
+						else if (step < 0 && out < std::numeric_limits<std::int64_t>::lowest() - step)
+							out = std::numeric_limits<std::int64_t>::lowest();
+						else
+							out += step;
+					}
+				} else if constexpr (std::is_same_v<T, std::uint64_t>) {
+					const double     d        = std::round(static_cast<double>(delta));
+					constexpr double kMaxStep = 18446744073709549568.0;  // largest double strictly below 2^64
+					out                       = *v;
+					if (d >= kMaxStep) {
+						out = std::numeric_limits<std::uint64_t>::max();
+					} else if (d <= -kMaxStep) {
+						out = 0;
+					} else if (d >= 0.0) {
+						const auto step = static_cast<std::uint64_t>(d);
+						out             = (out > std::numeric_limits<std::uint64_t>::max() - step) ? std::numeric_limits<std::uint64_t>::max() : (out + step);
+					} else {
+						const auto step = static_cast<std::uint64_t>(-d);
+						out             = (step > out) ? 0 : (out - step);
+					}
+				} else {
+					double next = static_cast<double>(*v) + static_cast<double>(delta);
+					if constexpr (std::is_integral_v<T>) {
+						next = std::clamp(
+							std::round(next),
+							static_cast<double>(std::numeric_limits<T>::lowest()),
+							static_cast<double>(std::numeric_limits<T>::max()));
+					}
+					out = static_cast<T>(next);
 				}
-				T out = static_cast<T>(next);
 				if (min && max) {
 					T lo = *static_cast<const T*>(min);
 					T hi = *static_cast<const T*>(max);

@@ -82,6 +82,8 @@ namespace ImGui
 	{
 		if (a_hovered)
 			*a_hovered = -1;
+		if (!label || !current_item)
+			return false;
 
 		ImGuiContext& g      = *GImGui;
 		ImGuiWindow*  window = GetCurrentWindow();
@@ -113,9 +115,6 @@ namespace ImGui
 		PushStyleVar(ImGuiStyleVar_FramePadding, { padX, padY });
 		PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);  // Prevents double frame
 		PushStyleVar(ImGuiStyleVar_FrameRounding, GetFrameRounding());
-
-		if (!label || !current_item)
-			return false;
 
 		const bool  isHidden = std::string_view(label).starts_with("##");
 		std::string idStr    = isHidden ? std::string(label) : std::format("##{}", label);
@@ -240,13 +239,11 @@ namespace ImGui
 				badgeAspect = std::max(badgeAspect, icon->imageSize.x / icon->imageSize.y);
 		}
 
-		// Compute lightweight signatures to avoid re-running rapidfuzz/stable_sort every frame while popup is open
-		const auto hashSample = [&](std::span<const std::string> a_items) {
+		// Hash all item strings to avoid re-running rapidfuzz/stable_sort every frame while still detecting any in-place edits
+		const auto hashAll = [&](std::span<const std::string> a_items) {
 			std::uint64_t h = a_items.size() * 0x9E3779B97F4A7C15ull;
-			if (!a_items.empty()) {
-				h ^= string_hash{}(a_items.front()) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
-				h ^= string_hash{}(a_items[a_items.size() / 2]) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
-				h ^= string_hash{}(a_items.back()) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+			for (const auto& s : a_items) {
+				h ^= string_hash{}(s) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
 			}
 			return h;
 		};
@@ -259,7 +256,7 @@ namespace ImGui
 			return h;
 		};
 
-		const std::uint64_t itemsSig = hashSample(items);
+		const std::uint64_t itemsSig = hashAll(items);
 		const std::uint64_t favsSig  = hashFavs(a_favourites);
 		const bool          needRebuild =
 			!filterState.cacheValid ||

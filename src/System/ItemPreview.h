@@ -3,8 +3,9 @@
 // Keeps the item menus' 3D preview and item cards out of the way while any plugin asks, e.g. while the item's shown on the player instead
 namespace ItemPreview
 {
-	// Installs item-preview hooks eagerly at startup so code and vtables are never patched mid-gameplay
-	void Install();
+	// Installs chaining item-menu vtable hooks at kDataLoaded before item/magic menus open or Present scans VTABLE[6].
+	// The non-chaining LoadInventoryItem branch stays lazy until a plugin requests preview hiding.
+	void InstallMenuHooks();
 
 	// Resets cached Scaleform menu pointers and transient card holds before a save loads
 	void OnPreLoadGame();

@@ -866,7 +866,7 @@ namespace FUCK::Host
 		const char* rawPlugin = FUCKMan::GetSingleton()->GetCurrentRenderingPlugin();
 		std::string pluginName = (rawPlugin && *rawPlugin) ? rawPlugin : "FUCK";
 
-		const auto& favourites = favManager->GetFavourites(pluginName, label);
+		const Set<std::string> favourites = favManager->GetFavouritesCopy(pluginName, label);
 
 		bool result = ImGui::ComboWithFilter(label, current_item, vecItems, popup_max_height, &favourites, &favToggled);
 
@@ -1568,8 +1568,7 @@ namespace FUCK::Host
 	{
 		if (!plugin || !list || !callback)
 			return;
-		for (const auto& name : FUCK::FavouritesManager::GetSingleton()->GetFavourites(plugin, list))
-			callback(name.c_str(), userdata);
+		FUCK::FavouritesManager::GetSingleton()->ForEachFavourite(plugin, list, callback, userdata);
 	}
 
 	// ==================================================

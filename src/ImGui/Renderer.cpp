@@ -197,11 +197,20 @@ namespace ImGui::Renderer
 
 		auto* drawData = GetDrawData();
 		manager->DrawClosingWindows(drawData);
-		// Skip the DX11 render pass when flat screen has zero draw lists to avoid idle VB/IB maps and state backup
+		// Skip the DX11 render pass when flat screen has zero draw lists to avoid idle VB/IB maps and state backup,
+		// while still flushing any pending Dear ImGui 1.92 GPU texture creates, updates, or destroys
 		if (vrConnected) {
 			g_vrHelper.RenderFrame();
-		} else if (drawData && drawData->Valid && drawData->CmdListsCount > 0) {
-			ImGui_ImplDX11_RenderDrawData(drawData);
+		} else if (drawData && drawData->Valid) {
+			if (drawData->CmdListsCount > 0) {
+				ImGui_ImplDX11_RenderDrawData(drawData);
+			} else if (drawData->Textures != nullptr) {
+				for (ImTextureData* tex : *drawData->Textures) {
+					if (tex && tex->Status != ImTextureStatus_OK) {
+						ImGui_ImplDX11_UpdateTexture(tex);
+					}
+				}
+			}
 		}
 
 		DrawHud();
@@ -248,10 +257,10 @@ namespace ImGui::Renderer
 			}
 
 			if (func) {
-				return CallWindowProc(func, hWnd, uMsg, wParam, lParam);
+				return CallWindowProcA(func, hWnd, uMsg, wParam, lParam);
 			}
 
-			return DefWindowProc(hWnd, uMsg, wParam, lParam);
+			return DefWindowProcA(hWnd, uMsg, wParam, lParam);
 		}
 		static inline WNDPROC func;
 	};

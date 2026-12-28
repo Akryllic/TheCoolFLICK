@@ -372,6 +372,8 @@ namespace Input
 			}
 
 			// BLOCKERS
+			if (unifiedKey >= Keymap::kVRBase)
+				continue;
 			if (device == RE::INPUT_DEVICE::kMouse && (key == static_cast<uint32_t>(MOUSE::kLeftButton) || key == static_cast<uint32_t>(MOUSE::kRightButton)))
 				continue;
 			if (device == RE::INPUT_DEVICE::kKeyboard && (key == static_cast<uint32_t>(KEY::kLeftWin) || key == static_cast<uint32_t>(KEY::kRightWin)))

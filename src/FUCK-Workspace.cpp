@@ -114,9 +114,7 @@ static void WriteJsonIfChanged(const T& a_data, const std::string& a_path)
 		}
 	}
 
-	const auto wTmp  = SKSE::stl::utf8_to_utf16(tmpPath).value_or(L"");
-	const auto wDest = SKSE::stl::utf8_to_utf16(a_path).value_or(L"");
-	if (wTmp.empty() || wDest.empty() || !MoveFileExW(wTmp.c_str(), wDest.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+	if (!::MoveFileExW(fs::path(tmpPath).c_str(), fs::path(a_path).c_str(), MOVEFILE_REPLACE_EXISTING)) {
 		logger::warn("Failed to commit workspace file {}", a_path);
 		fs::remove(tmpPath, ec);
 		return;

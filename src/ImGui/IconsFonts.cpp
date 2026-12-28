@@ -252,8 +252,6 @@ namespace IconFont
 		_loadedFonts = true;
 		auto& io     = ImGui::GetIO();
 		io.Fonts->Clear();
-		if (a_isPrimaryContext)
-			_capMiddles.clear();
 
 		// Set before any font is added, so the flags apply from the first build. Hinting flags are set per-font in LoadFontIconSet()
 		// because atlas flags are OR'd into every font
@@ -281,8 +279,8 @@ namespace IconFont
 		const VMetrics    faMetrics  = ReadVMetrics(faPath).value_or(VMetrics{ 0.875f, -0.125f });
 
 		FontSet fonts;
-		fonts.regular = LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, customPath, faPath, &faMetrics);
-		fonts.large   = LoadFontIconSet(_baseLargeFontSize, _baseLargeIconSize, ranges, customPath, faPath, &faMetrics);
+		fonts.regular = LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, customPath, faPath, &faMetrics, fonts.capMiddles);
+		fonts.large   = LoadFontIconSet(_baseLargeFontSize, _baseLargeIconSize, ranges, customPath, faPath, &faMetrics, fonts.capMiddles);
 
 		// The game font's light and bold faces, loaded only when they're separate fonts rather than the regular one again
 		const auto& medium = GameFonts::Get(GameFonts::Face::kMedium);
@@ -290,7 +288,7 @@ namespace IconFont
             const auto& face = GameFonts::Get(a_face);
             if (!useGame || face.ttf.empty() || face.ttf.data() == medium.ttf.data() || face.ttf == medium.ttf)
                 return nullptr;
-            return LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, customPath, faPath, &faMetrics, a_face);
+            return LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, customPath, faPath, &faMetrics, fonts.capMiddles, a_face);
         };
 		fonts.light = otherFace(GameFonts::Face::kLight);
 		fonts.bold  = otherFace(GameFonts::Face::kBold);
@@ -300,7 +298,7 @@ namespace IconFont
 		const std::string giPath = ResolveFontPath(FONT_ICON_FILE_NAME_GI);
 		if (std::filesystem::exists(giPath, ec) && !ec) {
 			const VMetrics giMetrics = ReadVMetrics(giPath).value_or(VMetrics{ 0.875f, -0.125f });
-			fonts.gameIcons          = LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, customPath, giPath, &giMetrics, GameFonts::Face::kMedium, IconSet::kGameIcons);
+			fonts.gameIcons          = LoadFontIconSet(_baseFontSize, _baseIconSize, ranges, customPath, giPath, &giMetrics, fonts.capMiddles, GameFonts::Face::kMedium, IconSet::kGameIcons);
 		}
 
 		if (a_isPrimaryContext) {
@@ -309,10 +307,11 @@ namespace IconFont
 			_textWidthScale                       = useGame && medium.widthPerEm > 0.0f ? std::clamp(medium.widthPerEm / BUILT_IN_WIDTH_PER_EM, 1.0f, 1.5f) : 1.0f;
 			_primaryFonts                         = fonts;
 		}
-		_contextFonts[ctx] = fonts;
+		_contextFonts[ctx] = std::move(fonts);
 
-		io.FontDefault                 = fonts.regular;
-		ImGui::GetStyle().FontSizeBase = fonts.regular->LegacySize;
+		const auto& activeFonts        = _contextFonts[ctx];
+		io.FontDefault                 = activeFonts.regular;
+		ImGui::GetStyle().FontSizeBase = activeFonts.regular->LegacySize;
 
 		// ImGui 1.92 DX11 backend sets ImGuiBackendFlags_RendererHasTextures and updates font textures
 		// automatically on RenderDrawData without tearing down HLSL shaders and pipeline state objects.
@@ -323,7 +322,7 @@ namespace IconFont
 		}
 	}
 
-	ImFont* Manager::LoadFontIconSet(float a_fontSize, float a_iconSize, const ImVector<ImWchar>& a_ranges, const std::string& a_resolvedFontPath, const std::string& a_iconPath, const void* a_iconMetrics, GameFonts::Face a_face, IconSet a_icons) const
+	ImFont* Manager::LoadFontIconSet(float a_fontSize, float a_iconSize, const ImVector<ImWchar>& a_ranges, const std::string& a_resolvedFontPath, const std::string& a_iconPath, const void* a_iconMetrics, std::unordered_map<const ImFont*, float>& a_capMiddles, GameFonts::Face a_face, IconSet a_icons) const
 	{
 		const auto& io = ImGui::GetIO();
 
@@ -372,7 +371,7 @@ namespace IconFont
 		const VMetrics  text  = font->Sources.Size > 0 ? ReadVMetrics(font->Sources[0]->FontData, font->Sources[0]->FontDataSize).value_or(VMetrics{}) : VMetrics{};
 		const VMetrics& icons = *static_cast<const VMetrics*>(a_iconMetrics);
 		icon_config.GlyphOffset.y = icons.SpanMiddle() * a_iconSize - text.CapMiddle() * a_fontSize;
-		_capMiddles[font]         = text.CapMiddle();
+		a_capMiddles[font]        = text.CapMiddle();
 
 		io.Fonts->AddFontFromFileTTF(a_iconPath.c_str(), a_iconSize, &icon_config, iconRanges);
 		return font;
@@ -380,8 +379,12 @@ namespace IconFont
 
 	float Manager::GetCapMiddle(const ImFont* a_font) const
 	{
-		const auto it = _capMiddles.find(a_font);
-		return it != _capMiddles.end() ? it->second : VMetrics{}.CapMiddle();
+		const auto& caps = CurrentFontSet().capMiddles;
+		if (const auto it = caps.find(a_font); it != caps.end())
+			return it->second;
+		if (const auto it = _primaryFonts.capMiddles.find(a_font); it != _primaryFonts.capMiddles.end())
+			return it->second;
+		return VMetrics{}.CapMiddle();
 	}
 
 	void Manager::LoadIcons()

@@ -22,6 +22,7 @@ namespace Camera
 
 		Core core;
 
+		std::uint64_t            id     = 0;
 		FUCK::ICameraClient*     client = nullptr;
 		std::string              context;
 		FUCK::CameraBase         base  = FUCK::CameraBase::kOffset;
@@ -292,7 +293,7 @@ namespace Camera
 		// rather than swinging round to whatever it was looking at (a merchant, held through the barter menu). Decided as the session begins
 		bool TurnsHeading() const { return _current && _current->turnsHeading; }
 
-		void RunControls(float a_interval);
+		void RunControls(std::unique_lock<std::recursive_mutex>& a_lock, float a_interval);
 		void LandIfInstant();  // kInstantMoves, after a move the client asked for
 		void UpdateEffects(float a_interval);
 		void UpdateObstructions(float a_interval);  // kHideObstructions, once the camera's placed
@@ -300,7 +301,7 @@ namespace Camera
 		void ReleaseHead(Session& a_session);
 		void ApplySubjectPose(float a_interval);  // each update, after the player's animation, and after the game's camera update
 		void RestoreSubjectPose(Session& a_session);
-		void ApplyNode(float a_interval = 0.0f);
+		void ApplyNode(std::unique_lock<std::recursive_mutex>& a_lock, float a_interval = 0.0f);
 		void RevertNode();
 		void UpdatePresetHotkeys(bool a_allowed);
 		bool CapturePreset(bool a_withSubject, Preset& a_preset);
@@ -314,19 +315,22 @@ namespace Camera
 		void SetUpStart(const FUCK::CameraSessionOptions& a_options);
 		void RememberCamera();
 
-		void EnterBase(Session& a_session);
-		void LeaveBase(Session& a_session);
-		void PauseCurrent(bool a_handingOver = false);
-		void EndCurrent(bool a_takenOver);
-		void Remove(Session& a_session);
-		void TryResume();
-		bool IsBaseReady(const Session& a_session) const;
+		void                 EnterBase(Session& a_session);
+		void                 LeaveBase(Session& a_session);
+		FUCK::ICameraClient* PauseCurrentLocked(bool a_handingOver = false);
+		FUCK::ICameraClient* EndCurrentLocked(bool a_takenOver);
+		void                 RemoveLocked(Session& a_session);
+		FUCK::ICameraClient* TryResumeLocked();
+		void                 TryResume();
+		bool                 IsBaseReady(const Session& a_session) const;
 
 		void UpdateSmoothCam();
 		void UpdateCinemacam();
 		void UpdateTDM();
 		void Notify(FUCK::CameraEvent a_event, const std::string& a_context) const;
 		void SyncAtomicsLocked();
+		void ClearPendingInput();
+		void PublishShownRaw(const RE::NiPoint3& a_translate, const RE::NiMatrix3& a_rotate, float a_fov, const FUCK::ICameraClient* a_by);
 		bool IsActiveLocked(const FUCK::ICameraClient* a_client) const { return a_client && _current && _current->client == a_client; }
 
 		struct Listener
@@ -337,32 +341,46 @@ namespace Camera
 		mutable std::mutex    _listenerLock;
 		std::vector<Listener> _listeners;
 
+		// Global lock order: ImGui::Renderer::frameLock -> _lock -> leaf locks (_uiSnapshotLock, _shownRawLock, _inputAccumLock, _listenerLock).
+		// Never invoke RefreshGameState() or plugin callbacks while holding _lock.
 		mutable std::recursive_mutex _lock;
 
-		std::atomic<bool> _hasActiveSession{ false };
-		std::atomic<bool> _hasPendingResume{ false };
-		std::atomic<bool> _resumeTaskQueued{ false };
-		std::atomic<bool> _runsPhysics{ false };
-		std::atomic<bool> _isPausing{ false };
-		std::atomic<bool> _passesModifierTaps{ false };
+		std::atomic<bool>          _hasActiveSession{ false };
+		std::atomic<bool>          _hasPendingResume{ false };
+		std::atomic<bool>          _resumeTaskQueued{ false };
+		std::atomic<bool>          _runsPhysics{ false };
+		std::atomic<bool>          _isPausing{ false };
+		std::atomic<bool>          _passesModifierTaps{ false };
+		std::atomic<std::uint32_t> _activeFlags{ 0 };
+		std::atomic<bool>          _inputAllowedAtomic{ true };
+		std::atomic<bool>          _mouseLockedAtomic{ false };
+		std::atomic<bool>          _cameraMovesAtomic{ true };
+		std::atomic<bool>          _coreIsDragging{ false };
+		std::atomic<std::uint8_t>  _heldAtBeginMask{ 0 };
+		std::atomic<std::uint64_t> _loadGen{ 0 };
 
 		mutable std::mutex _uiSnapshotLock;
 		UISnapshot         _uiSnapshot;
 
+		mutable std::mutex _inputAccumLock;
+		float              _accumScroll = 0.0f;
+		ImVec2             _accumDrag{ 0.0f, 0.0f };
+
 		Config _config;
 
 		std::vector<std::unique_ptr<Session>> _sessions;            // oldest first. The last is current unless it's waiting to resume
-		Session*                              _current = nullptr;  // the running session, if any
+		Session*                              _current        = nullptr;  // the running session, if any
+		std::uint64_t                         _nextSessionId  = 0;
 
-		bool  _isUpdating     = false;  // inside the client's OnCameraUpdate(), the only time MoveCamera() applies
-		float _updateInterval = 0.0f;
+		bool          _isUpdating          = false;  // inside the client's OnCameraUpdate(), the only time MoveCamera() applies
+		std::uint64_t _updatingSessionId   = 0;
+		float         _updateInterval      = 0.0f;
+		bool          _scrollBlockedCached = false;
 
-		// The client's last control state, read by the input hook between frames
-		bool _inputAllowed  = true;
-		bool _mouseLocked   = false;
-		bool _cameraMoves   = true;
-
-		std::vector<std::uint32_t> _heldAtBegin;  // drag buttons held as the first session began, until released
+		// The client's last control state, mirrored into atomics for lock-free input hook reads
+		bool _inputAllowed = true;
+		bool _mouseLocked  = false;
+		bool _cameraMoves  = true;
 
 		bool GetShownView(FUCK::CameraPose& a_view) const;
 
@@ -376,7 +394,8 @@ namespace Camera
 			const FUCK::ICameraClient*            by    = nullptr;
 			bool                                  valid = false;
 		};
-		ShownRaw _shownRaw;
+		mutable std::mutex _shownRawLock;
+		ShownRaw           _shownRaw;
 
 		// The applet's frame state, shared as only the current session draws it
 		std::atomic<bool> _presetHovered{ false };  // the list is open over an entry, so Ctrl+1-9 assigns rather than loads

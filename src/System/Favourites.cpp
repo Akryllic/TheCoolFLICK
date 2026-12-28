@@ -85,20 +85,37 @@ namespace FUCK
 		SaveFavouritesLocked(a_pluginName);
 	}
 
-	// Called every frame by each filtered combo, so it only looks, never adding an empty entry
-	const Set<std::string>& FavouritesManager::GetFavourites(const std::string& a_pluginName, const std::string& a_comboLabel)
+	Set<std::string> FavouritesManager::GetFavouritesCopy(const std::string& a_pluginName, const std::string& a_comboLabel)
 	{
-		static const Set<std::string> s_empty;
-
 		std::scoped_lock lock(_lock);
 		LoadFavouritesLocked(a_pluginName);
 
 		auto itPlugin = _favourites.find(a_pluginName);
 		if (itPlugin == _favourites.end())
-			return s_empty;
+			return {};
 
 		auto itCombo = itPlugin->second.find(a_comboLabel);
-		return itCombo != itPlugin->second.end() ? itCombo->second : s_empty;
+		return itCombo != itPlugin->second.end() ? itCombo->second : Set<std::string>{};
+	}
+
+	void FavouritesManager::ForEachFavourite(const std::string& a_pluginName, const std::string& a_list, void (*a_callback)(const char*, void*), void* a_userdata)
+	{
+		if (!a_callback)
+			return;
+
+		std::vector<std::string> snapshot;
+		{
+			std::scoped_lock lock(_lock);
+			LoadFavouritesLocked(a_pluginName);
+			if (auto itPlugin = _favourites.find(a_pluginName); itPlugin != _favourites.end()) {
+				if (auto itCombo = itPlugin->second.find(a_list); itCombo != itPlugin->second.end()) {
+					snapshot.assign(itCombo->second.begin(), itCombo->second.end());
+				}
+			}
+		}
+
+		for (const auto& name : snapshot)
+			a_callback(name.c_str(), a_userdata);
 	}
 
 	bool FavouritesManager::IsFavourited(const std::string& a_pluginName, const std::string& a_comboLabel, const std::string& a_edid)
@@ -123,8 +140,6 @@ namespace FUCK
 			edids.erase(a_edid);
 		}
 
-		// An emptied combo stays in memory, as a caller may still hold the set from GetFavourites.
-		// SaveFavourites leaves it out of the file
 		SaveFavouritesLocked(a_pluginName);
 	}
 

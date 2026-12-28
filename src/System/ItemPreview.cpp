@@ -30,13 +30,16 @@ namespace
 		}
 	};
 
-	std::mutex                g_lock;
-	Asks                      previewAsks;
-	Asks                      cardAsks;
-	std::atomic<std::uint8_t> g_previewMask{ 0 };
-	std::atomic<std::uint8_t> g_cardMask{ 0 };
-	std::atomic<std::uint8_t> g_awaitingMask{ 0 };
-	std::once_flag            g_installOnce;
+	std::mutex                 g_lock;
+	Asks                       previewAsks;
+	Asks                       cardAsks;
+	std::atomic<std::uint8_t>  g_previewMask{ 0 };
+	std::atomic<std::uint8_t>  g_cardMask{ 0 };
+	std::atomic<std::uint8_t>  g_awaitingMask{ 0 };
+	std::atomic<std::uint8_t>  g_prevAppliedMask{ 0 };
+	std::atomic<std::uint64_t> g_loadGen{ 0 };
+	std::once_flag             g_loadHookOnce;
+	std::once_flag             g_menuHooksOnce;
 
 	// the item menu open, as the magic menu can be open over the inventory's own load. none at a bench, whose 3D is its own
 	ItemMenus OpenMenu()
@@ -94,6 +97,7 @@ namespace
 
 		static void Install()
 		{
+			// patchsite 51757+0x0/5, 1.7.104:51757+0x0/5, 1.5.97:50884+0x0/5
 			REL::Relocation<std::uintptr_t> target{ RELOCATION_ID(50884, 51757) };
 			SKSE::GetTrampoline().write_branch<5>(target.address(), thunk);
 			logger::info("Installed item preview hook");
@@ -264,10 +268,16 @@ namespace
 		static inline constexpr std::size_t            idx{ 0x06 };
 	};
 
-	void InstallAllHooks()
+	void InstallLoadHook()
 	{
-		std::call_once(g_installOnce, []() {
+		std::call_once(g_loadHookOnce, []() {
 			LoadItem::Install();
+		});
+	}
+
+	void InstallMenuHooksOnce()
+	{
+		std::call_once(g_menuHooksOnce, []() {
 			stl::write_vfunc<RE::InventoryMenu, AdvanceMovie<RE::InventoryMenu>>();
 			stl::write_vfunc<RE::BarterMenu, AdvanceMovie<RE::BarterMenu>>();
 			stl::write_vfunc<RE::ContainerMenu, AdvanceMovie<RE::ContainerMenu>>();
@@ -283,13 +293,15 @@ namespace
 
 namespace ItemPreview
 {
-	void Install()
+	void InstallMenuHooks()
 	{
-		InstallAllHooks();
+		InstallMenuHooksOnce();
 	}
 
 	void OnPreLoadGame()
 	{
+		g_loadGen.fetch_add(1, std::memory_order_acq_rel);
+		g_prevAppliedMask.store(0, std::memory_order_relaxed);
 		g_awaitingMask.store(0, std::memory_order_relaxed);
 		for (auto& c : cardsByMenu)
 			c.Reset();
@@ -300,24 +312,32 @@ namespace ItemPreview
 		if (!a_plugin)
 			return;
 
-		InstallAllHooks();
-
-		std::uint8_t prevMask = 0;
-		std::uint8_t nextMask = 0;
 		{
 			std::scoped_lock lock(g_lock);
-			prevMask = MaskOf(previewAsks.menus);
 			previewAsks.Set(a_plugin, a_preview);
 			cardAsks.Set(a_plugin, a_card);
-			nextMask = MaskOf(previewAsks.menus);
-			g_previewMask.store(nextMask, std::memory_order_release);
+			g_previewMask.store(MaskOf(previewAsks.menus), std::memory_order_release);
 			g_cardMask.store(MaskOf(cardAsks.menus), std::memory_order_release);
 		}
 
-		const auto applyOnMainThread = [prevMask, nextMask]() {
+		// Install hooks lazily on the main thread only when a plugin requests hiding,
+		// and re-read live masks so out-of-order tasks cannot apply stale state
+		const auto gen               = g_loadGen.load(std::memory_order_acquire);
+		const auto applyOnMainThread = [gen]() {
+			const auto livePreview = g_previewMask.load(std::memory_order_acquire);
+			const auto liveCard    = g_cardMask.load(std::memory_order_acquire);
+			if (livePreview != 0)
+				InstallLoadHook();
+			if ((livePreview | liveCard) != 0)
+				InstallMenuHooksOnce();
+
+			if (g_loadGen.load(std::memory_order_acquire) != gen)
+				return;
+
+			const auto prevMask = g_prevAppliedMask.exchange(livePreview, std::memory_order_acq_rel);
 			const auto open     = OpenMenu();
 			const auto openMask = MaskOf(open);
-			if ((nextMask & openMask) != 0) {
+			if ((livePreview & openMask) != 0) {
 				UnloadItem();
 			} else if ((prevMask & openMask) != 0 && !IsItemLoaded()) {
 				g_awaitingMask.fetch_or(openMask, std::memory_order_relaxed);

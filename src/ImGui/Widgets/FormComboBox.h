@@ -207,7 +207,8 @@ namespace ImGui
 			if (pluginName.empty())
 				pluginName = "FUCK";
 
-			for (const auto& edid : favManager->GetFavourites(pluginName, rawName)) {
+			const auto favourites = favManager->GetFavouritesCopy(pluginName, rawName);
+			for (const auto& edid : favourites) {
 				if (const auto form = allModForms.GetForm(edid)) {
 					favModForms.AddForm(edid, form);
 				}
@@ -335,7 +336,8 @@ namespace ImGui
 				if (pluginName.empty())
 					pluginName = "FUCK";
 
-				formResult = modNameForms[curMod].GetComboWithFilterResult(a_actor, &favManager->GetFavourites(pluginName, rawName), &favToggled);
+				const auto favourites = favManager->GetFavouritesCopy(pluginName, rawName);
+				formResult            = modNameForms[curMod].GetComboWithFilterResult(a_actor, &favourites, &favToggled);
 
 				if (!favToggled.empty()) {
 					ToggleFavourite(pluginName, favToggled);

@@ -119,6 +119,30 @@ namespace
 	{
 		return FUCK::ScaledSliderFloat(a_label, a_value, a_default / 10.0f, a_default * 2.0f, 10.0f / a_default);
 	}
+
+	// Releases a unique_lock on a recursive_mutex across an external callback and re-acquires it on scope exit
+	struct ScopedUnlock
+	{
+		std::unique_lock<std::recursive_mutex>& lock;
+		explicit ScopedUnlock(std::unique_lock<std::recursive_mutex>& a_lock) :
+			lock(a_lock)
+		{
+			lock.unlock();
+		}
+		~ScopedUnlock() { lock.lock(); }
+	};
+
+	constexpr std::uint8_t HeldBitForKey(std::uint32_t a_key) noexcept
+	{
+		namespace Keys = Input::Keymap;
+		if (a_key == Keys::kMouse_Right)
+			return 1u << 0;
+		if (a_key == Keys::kMouse_Middle)
+			return 1u << 1;
+		if (a_key == Keys::kGP_RB)
+			return 1u << 2;
+		return 0u;
+	}
 }
 
 namespace Camera
@@ -190,11 +214,44 @@ namespace Camera
 	void Manager::SyncAtomicsLocked()
 	{
 		const bool active = _current != nullptr;
-		_hasActiveSession.store(active, std::memory_order_relaxed);
-		_hasPendingResume.store(!active && !_sessions.empty(), std::memory_order_relaxed);
-		_runsPhysics.store(active && (_current->flags & FUCK::CameraSessionFlags::kRunPhysics), std::memory_order_relaxed);
-		_isPausing.store(active && (_current->flags & FUCK::CameraSessionFlags::kFreezeTime), std::memory_order_relaxed);
-		_passesModifierTaps.store(active && _inputAllowed && !(_current->flags & FUCK::CameraSessionFlags::kBlockControls), std::memory_order_relaxed);
+		if (active) {
+			_activeFlags.store(static_cast<std::uint32_t>(_current->flags), std::memory_order_relaxed);
+			_inputAllowedAtomic.store(_inputAllowed, std::memory_order_relaxed);
+			_mouseLockedAtomic.store(_mouseLocked, std::memory_order_relaxed);
+			_cameraMovesAtomic.store(_cameraMoves, std::memory_order_relaxed);
+			_coreIsDragging.store(_current->core.IsDragging(), std::memory_order_relaxed);
+			_runsPhysics.store(static_cast<bool>(_current->flags & FUCK::CameraSessionFlags::kRunPhysics), std::memory_order_relaxed);
+			_isPausing.store(static_cast<bool>(_current->flags & FUCK::CameraSessionFlags::kFreezeTime), std::memory_order_relaxed);
+			_passesModifierTaps.store(_inputAllowed && !(_current->flags & FUCK::CameraSessionFlags::kBlockControls), std::memory_order_relaxed);
+			_hasPendingResume.store(false, std::memory_order_relaxed);
+			_hasActiveSession.store(true, std::memory_order_release);
+		} else {
+			_hasActiveSession.store(false, std::memory_order_release);
+			_activeFlags.store(0, std::memory_order_relaxed);
+			_coreIsDragging.store(false, std::memory_order_relaxed);
+			_runsPhysics.store(false, std::memory_order_relaxed);
+			_isPausing.store(false, std::memory_order_relaxed);
+			_passesModifierTaps.store(false, std::memory_order_relaxed);
+			_hasPendingResume.store(!_sessions.empty(), std::memory_order_relaxed);
+		}
+	}
+
+	void Manager::ClearPendingInput()
+	{
+		std::scoped_lock accumLock(_inputAccumLock);
+		_accumScroll = 0.0f;
+		_accumDrag   = ImVec2{ 0.0f, 0.0f };
+	}
+
+	void Manager::PublishShownRaw(const RE::NiPoint3& a_translate, const RE::NiMatrix3& a_rotate, float a_fov, const FUCK::ICameraClient* a_by)
+	{
+		std::scoped_lock shownLock(_shownRawLock);
+		_shownRaw.translate = a_translate;
+		_shownRaw.rotate    = a_rotate;
+		_shownRaw.fov       = a_fov;
+		_shownRaw.at        = std::chrono::steady_clock::now();
+		_shownRaw.by        = a_by;
+		_shownRaw.valid     = true;
 	}
 
 	Manager::UISnapshot Manager::GetUISnapshot() const
@@ -205,49 +262,59 @@ namespace Camera
 
 	void Manager::OnPreLoadGame()
 	{
-		std::scoped_lock lock(_lock);
-		Effects::Reset();
-		Obstructions::ResetAll();
+		{
+			std::scoped_lock lock(_lock);
+			_loadGen.fetch_add(1, std::memory_order_acq_rel);
+			Effects::Reset();
+			Obstructions::ResetAll();
 
-		while (!_sessions.empty()) {
-			auto& session = *_sessions.back();
-			const bool isTop = (_current == &session);
-			ReleaseHead(session);
-			RestoreSubjectPose(session);
-			if (isTop) {
-				RevertNode();
-			}
-			RestoreMovement(session);
-			if (!session.paused) {
-				session.core.Reset();
-			}
-			session.enteredFreeCamera = false;
-			session.freeBase.valid    = false;
-			session.freeFinal.valid   = false;
-			if (session.disabledSaving) {
-				if (auto player = RE::PlayerCharacter::GetSingleton()) {
-					player->GetPlayerRuntimeData().byCharGenFlag.reset(RE::PlayerCharacter::ByCharGenFlag::kDisableSaving);
+			while (!_sessions.empty()) {
+				auto&      session = *_sessions.back();
+				const bool isTop   = (_current == &session);
+				ReleaseHead(session);
+				RestoreSubjectPose(session);
+				if (isTop) {
+					RevertNode();
 				}
-				session.disabledSaving = false;
+				RestoreMovement(session);
+				if (!session.paused) {
+					session.core.Reset();
+				}
+				session.enteredFreeCamera = false;
+				session.freeBase.valid    = false;
+				session.freeFinal.valid   = false;
+				if (session.disabledSaving) {
+					if (auto player = RE::PlayerCharacter::GetSingleton()) {
+						player->GetPlayerRuntimeData().byCharGenFlag.reset(RE::PlayerCharacter::ByCharGenFlag::kDisableSaving);
+					}
+					session.disabledSaving = false;
+				}
+				session.presets.Close();
+				_sessions.pop_back();
+				_current = nullptr;
 			}
-			session.presets.Close();
-			_sessions.pop_back();
-			_current = nullptr;
+
+			_heldAtBeginMask.store(0, std::memory_order_relaxed);
+			ClearPendingInput();
+			{
+				std::scoped_lock shownLock(_shownRawLock);
+				_shownRaw = {};
+			}
+			_isUpdating          = false;
+			_updatingSessionId   = 0;
+			_scrollBlockedCached = false;
+			_inputAllowed        = true;
+			_mouseLocked         = false;
+			_cameraMoves         = true;
+			_presetHovered.store(false, std::memory_order_relaxed);
+			_resumeTaskQueued.store(false, std::memory_order_release);
+			SyncAtomicsLocked();
+
+			UpdateSmoothCam();
+			UpdateCinemacam();
+			UpdateTDM();
 		}
 
-		_heldAtBegin.clear();
-		_shownRaw         = {};
-		_isUpdating       = false;
-		_inputAllowed     = true;
-		_mouseLocked      = false;
-		_cameraMoves      = true;
-		_presetHovered.store(false, std::memory_order_relaxed);
-		_resumeTaskQueued.store(false, std::memory_order_release);
-		SyncAtomicsLocked();
-
-		UpdateSmoothCam();
-		UpdateCinemacam();
-		UpdateTDM();
 		FUCKMan::GetSingleton()->RefreshGameState();
 	}
 
@@ -272,184 +339,248 @@ namespace Camera
 			return false;
 
 		std::string beganContext;
+		bool        began = false;
 		{
-			std::scoped_lock lock(_lock);
+			std::unique_lock<std::recursive_mutex> lock(_lock);
 
-			// The same client beginning again starts over, without being told it was taken over
-			if (auto existing = Find(opts.client)) {
-				if (existing == _current) {
-					EndCurrent(false);
-				} else {
-					Remove(*existing);
-				}
-			}
-
-			// kContinueView: over a resumable session on the same subject and base, its camera is carried on as it is, copied before the pause
-			// clears its FOV
-			FUCK::ICameraClient* continuedClient = nullptr;
-			std::optional<Core>  carried;
-			// A session with no subject shows the player, so the two are compared by who they show
-			auto* const wanted      = opts.subject ? opts.subject : RE::PlayerCharacter::GetSingleton();
-			auto* const currentShow = _current ? ShownBy(*_current) : nullptr;
-			if ((opts.flags & FUCK::CameraSessionFlags::kContinueView) && _current && (_current->flags & FUCK::CameraSessionFlags::kResumable) &&
-				_current->base == opts.base && IsOffsetBase(opts.base) && currentShow == wanted) {
-				continuedClient = _current->client;
-				carried.emplace(_current->core);
-				logger::info("Camera session carries on {}", GetName(*_current));
-			} else if (opts.flags & FUCK::CameraSessionFlags::kContinueView) {
-				if (!_current)
-					logger::info("Camera session has nothing to carry on: it begins as without kContinueView");
-				else
-					logger::info("Camera session can't carry on {} ({}): it begins as without kContinueView", GetName(*_current),
-						!(_current->flags & FUCK::CameraSessionFlags::kResumable) ? "not resumable" :
-						_current->base != opts.base                               ? "another base" :
-						                                                            "another subject");
-			}
-
-			// kStartFromView: the view on screen. A session's as it holds it, else the game's own (a conversation camera's) as the last frame
-			// drew it, as the client may already have moved the game's camera or changed its FOV to set up its base. Not when the same client
-			// showed the last frame, so one beginning again (showing someone else) cuts, even past a session its end just resumed
-			constexpr auto                  SHOWN_VIEW_AGE = std::chrono::milliseconds(500);
+			FUCK::ICameraClient*            continuedClient   = nullptr;
+			std::optional<Core>             carried;
 			std::optional<FUCK::CameraPose> startView;
-			auto       camera    = RE::PlayerCamera::GetSingleton();
-			const bool shownLate = _shownRaw.valid && std::chrono::steady_clock::now() - _shownRaw.at < SHOWN_VIEW_AGE;
-			const bool ownView   = shownLate && _shownRaw.by == opts.client;
-			if ((opts.flags & FUCK::CameraSessionFlags::kStartFromView) && !ownView && !continuedClient) {
-				if (FUCK::CameraPose view; _current && GetShownView(view)) {
-					startView = view;
-				} else if (shownLate) {
-					FUCK::CameraPose rawView{};
-					rawView.position = _shownRaw.translate;
-					Maths::AnglesFromRotation(_shownRaw.rotate, rawView.pitch, rawView.yaw, rawView.roll);
-					rawView.fov = _shownRaw.fov;
-					startView   = rawView;
-				}
-			}
+			bool                            computedStartView = false;
 
-			if (_current) {
-				if (_current->flags & FUCK::CameraSessionFlags::kResumable) {
-					PauseCurrent(continuedClient != nullptr);
-				} else {
-					EndCurrent(true);
+			// Pause or take over any active session outside _lock so client callbacks cannot invert frameLock
+			for (int attempt = 0; attempt < 8; ++attempt) {
+				// The same client beginning again starts over, without being told it was taken over
+				if (auto existing = Find(opts.client)) {
+					if (existing == _current) {
+						EndCurrentLocked(false);
+					} else {
+						RemoveLocked(*existing);
+					}
 				}
-			}
 
-			// Re-validate after PauseCurrent() in case OnCameraPaused() ended the paused session
-			Session* continued = continuedClient ? Find(continuedClient) : nullptr;
-			if (!continued)
+				// kContinueView: over a resumable session on the same subject and base, its camera is carried on as it is, copied before the pause
+				// clears its FOV
+				continuedClient = nullptr;
 				carried.reset();
+				// A session with no subject shows the player, so the two are compared by who they show
+				auto* const wanted      = opts.subject ? opts.subject : RE::PlayerCharacter::GetSingleton();
+				auto* const currentShow = _current ? ShownBy(*_current) : nullptr;
+				if ((opts.flags & FUCK::CameraSessionFlags::kContinueView) && _current && (_current->flags & FUCK::CameraSessionFlags::kResumable) &&
+					_current->base == opts.base && IsOffsetBase(opts.base) && currentShow == wanted) {
+					continuedClient = _current->client;
+					carried.emplace(_current->core);
+					logger::info("Camera session carries on {}", GetName(*_current));
+				} else if (attempt == 0 && (opts.flags & FUCK::CameraSessionFlags::kContinueView)) {
+					if (!_current)
+						logger::info("Camera session has nothing to carry on: it begins as without kContinueView");
+					else
+						logger::info("Camera session can't carry on {} ({}): it begins as without kContinueView", GetName(*_current),
+							!(_current->flags & FUCK::CameraSessionFlags::kResumable) ? "not resumable" :
+							_current->base != opts.base                               ? "another base" :
+							                                                            "another subject");
+				}
 
-			auto session        = continued ? std::make_unique<Session>(*carried) : std::make_unique<Session>(*this);
-			session->client     = opts.client;
-			session->context    = opts.context ? opts.context : "";
-			session->base       = opts.base;
-			session->flags      = opts.flags;
-			session->hasSubject = opts.subject != nullptr;
-			session->subject    = session->hasSubject ? opts.subject->GetHandle() : RE::ActorHandle{};
-			session->alsoFramed = opts.alsoFramed ? opts.alsoFramed->GetHandle() : RE::ActorHandle{};
-			session->pendingPose      = startView;
-			session->pendingPoseEases = startView.has_value();
+				// kStartFromView: the view on screen. A session's as it holds it, else the game's own (a conversation camera's) as the last frame
+				// drew it, as the client may already have moved the game's camera or changed its FOV to set up its base. Not when the same client
+				// showed the last frame, so one beginning again (showing someone else) cuts, even past a session its end just resumed
+				if (!computedStartView) {
+					computedStartView             = true;
+					constexpr auto SHOWN_VIEW_AGE = std::chrono::milliseconds(500);
+					ShownRaw       shownSnap;
+					{
+						std::scoped_lock shownLock(_shownRawLock);
+						shownSnap = _shownRaw;
+					}
+					const bool shownLate = shownSnap.valid && std::chrono::steady_clock::now() - shownSnap.at < SHOWN_VIEW_AGE;
+					const bool ownView   = shownLate && shownSnap.by == opts.client;
+					if ((opts.flags & FUCK::CameraSessionFlags::kStartFromView) && !ownView && !continuedClient) {
+						if (FUCK::CameraPose view; _current && GetShownView(view)) {
+							startView = view;
+						} else if (shownLate) {
+							FUCK::CameraPose rawView{};
+							rawView.position = shownSnap.translate;
+							Maths::AnglesFromRotation(shownSnap.rotate, rawView.pitch, rawView.yaw, rawView.roll);
+							rawView.fov = shownSnap.fov;
+							startView   = rawView;
+						}
+					}
+				}
 
-			// Its camera, framing, part and facing, its held head and what it hid, so the handover can't be seen
-			if (continued) {
-				session->continued       = continued;
-				// Held as it was: the same part of the body framed, the pose followed the same way, turning, the head and what's hidden
-				using F              = FUCK::CameraSessionFlags;
-				constexpr int kShape = static_cast<int>(F::kFrameUpperBody) | static_cast<int>(F::kFollowPose) | static_cast<int>(F::kNoTurning) |
-				                       static_cast<int>(F::kHoldHeadStill) | static_cast<int>(F::kHideObstructions);
-				session->flags      = static_cast<FUCK::CameraSessionFlags>((static_cast<int>(session->flags) & ~kShape) | (static_cast<int>(continued->flags) & kShape));
-				session->alsoFramed = continued->alsoFramed;
-				session->framedPart      = continued->framedPart;
-				session->partSideView    = continued->partSideView;
-				session->partSize        = continued->partSize;
-				session->fixedTranslate  = continued->fixedTranslate;
-				session->fixedRotate     = continued->fixedRotate;
-				session->fixedSubjectPos = continued->fixedSubjectPos;
-				session->hasFixedBase    = continued->hasFixedBase;
-				session->subjectYaw      = continued->subjectYaw;
-				session->startSubjectYaw = continued->startSubjectYaw;
-				session->tilt            = continued->tilt;
-				if (session->flags & F::kHoldHeadStill) {
-					session->heldHead        = continued->heldHead;
-					session->heldHeadTracked = continued->heldHeadTracked;
-					continued->heldHead      = {};
+				if (!_current)
+					break;
+
+				FUCK::ICameraClient* pausedClient    = nullptr;
+				FUCK::ICameraClient* takenOverClient = nullptr;
+				if (_current->flags & FUCK::CameraSessionFlags::kResumable) {
+					pausedClient = PauseCurrentLocked(continuedClient != nullptr);
 				} else {
-					ReleaseHead(*continued);
+					takenOverClient = EndCurrentLocked(true);
 				}
-				RestoreSubjectPose(*continued);
-				if (session->flags & F::kHideObstructions)
-					Obstructions::Hand(continued->client, opts.client);
-				else
+
+				{
+					ScopedUnlock unlock(lock);
+					if (pausedClient)
+						pausedClient->OnCameraPaused();
+					else if (takenOverClient)
+						takenOverClient->OnCameraTakenOver();
+				}
+
+				// If a callback started or resumed another session re-entrantly, restore any held-over
+				// obstructions and head tracking on continuedClient before handling the new _current
+				if (_current) {
+					if (continuedClient) {
+						if (auto* cont = Find(continuedClient)) {
+							Obstructions::Restore(cont->client);
+							ReleaseHead(*cont);
+						}
+						continuedClient = nullptr;
+						carried.reset();
+					}
+					continue;
+				}
+				break;
+			}
+
+			if (!_current) {
+				// Re-validate after PauseCurrentLocked() in case OnCameraPaused() ended or displaced the paused session
+				Session* continued = continuedClient ? Find(continuedClient) : nullptr;
+				if (continued && (_sessions.empty() || _sessions.back().get() != continued || !continued->paused)) {
 					Obstructions::Restore(continued->client);
-			}
+					ReleaseHead(*continued);
+					continued = nullptr;
+				}
+				if (!continued)
+					carried.reset();
 
-			if (camera && camera->currentState) {
-				session->startingState = camera->currentState->id;
-			}
+				auto session              = continued ? std::make_unique<Session>(*carried) : std::make_unique<Session>(*this);
+				session->id               = ++_nextSessionId;
+				session->client           = opts.client;
+				session->context          = opts.context ? opts.context : "";
+				session->base             = opts.base;
+				session->flags            = opts.flags;
+				session->hasSubject       = opts.subject != nullptr;
+				session->subject          = session->hasSubject ? opts.subject->GetHandle() : RE::ActorHandle{};
+				session->alsoFramed       = opts.alsoFramed ? opts.alsoFramed->GetHandle() : RE::ActorHandle{};
+				session->pendingPose      = startView;
+				session->pendingPoseEases = startView.has_value();
 
-			_sessions.push_back(std::move(session));
-			_current = _sessions.back().get();
-			SyncAtomicsLocked();
+				// Its camera, framing, part and facing, its held head and what it hid, so the handover can't be seen
+				if (continued) {
+					session->continued = continued;
+					// Held as it was: the same part of the body framed, the pose followed the same way, turning, the head and what's hidden
+					using F              = FUCK::CameraSessionFlags;
+					constexpr int kShape = static_cast<int>(F::kFrameUpperBody) | static_cast<int>(F::kFollowPose) | static_cast<int>(F::kNoTurning) |
+					                       static_cast<int>(F::kHoldHeadStill) | static_cast<int>(F::kHideObstructions);
+					session->flags           = static_cast<FUCK::CameraSessionFlags>((static_cast<int>(session->flags) & ~kShape) | (static_cast<int>(continued->flags) & kShape));
+					session->alsoFramed      = continued->alsoFramed;
+					session->framedPart      = continued->framedPart;
+					session->partSideView    = continued->partSideView;
+					session->partSize        = continued->partSize;
+					session->fixedTranslate  = continued->fixedTranslate;
+					session->fixedRotate     = continued->fixedRotate;
+					session->fixedSubjectPos = continued->fixedSubjectPos;
+					session->hasFixedBase    = continued->hasFixedBase;
+					session->subjectYaw      = continued->subjectYaw;
+					session->startSubjectYaw = continued->startSubjectYaw;
+					session->tilt            = continued->tilt;
+					if (session->flags & F::kHoldHeadStill) {
+						session->heldHead        = continued->heldHead;
+						session->heldHeadTracked = continued->heldHeadTracked;
+						continued->heldHead      = {};
+					} else {
+						ReleaseHead(*continued);
+					}
+					RestoreSubjectPose(*continued);
+					if (session->flags & F::kHideObstructions)
+						Obstructions::Hand(continued->client, opts.client);
+					else
+						Obstructions::Restore(continued->client);
+				}
 
-			if (_sessions.size() == 1) {
-				// Drain any accumulated pre-session mouse movement once on start
-				(void)Input::Manager::GetSingleton()->TakeRawMouseDelta();
-				namespace Keys = Input::Keymap;
-				_heldAtBegin.clear();
-				for (const auto key : { Keys::kMouse_Right, Keys::kMouse_Middle, Keys::kGP_RB }) {
-					if (FUCK::IsInputDown(key))
-						_heldAtBegin.push_back(key);
+				auto* camera = RE::PlayerCamera::GetSingleton();
+				if (camera && camera->currentState) {
+					session->startingState = camera->currentState->id;
+				}
+
+				_sessions.push_back(std::move(session));
+				_current = _sessions.back().get();
+				ClearPendingInput();
+				SyncAtomicsLocked();
+
+				if (_sessions.size() == 1) {
+					// Drain any accumulated pre-session mouse movement once on start
+					(void)Input::Manager::GetSingleton()->TakeRawMouseDelta();
+					namespace Keys        = Input::Keymap;
+					std::uint8_t heldMask = 0;
+					for (const auto key : { Keys::kMouse_Right, Keys::kMouse_Middle, Keys::kGP_RB }) {
+						if (FUCK::IsInputDown(key))
+							heldMask |= HeldBitForKey(key);
+					}
+					_heldAtBeginMask.store(heldMask, std::memory_order_relaxed);
+				}
+
+				EnterBase(*_current);
+
+				// The client has set the camera up by now, so this is the pose the third-person base holds, unless it's carried on
+				if (_current->base == FUCK::CameraBase::kThirdPerson && !continued) {
+					if (auto node = camera ? camera->cameraRoot.get() : nullptr) {
+						_current->fixedTranslate = node->local.translate;
+						_current->fixedRotate    = node->local.rotate;
+						if (auto subject = GetSubject())
+							_current->fixedSubjectPos = subject->GetPosition();
+						_current->hasFixedBase = true;
+					}
+
+					// Moved on the held base only, so the game's own camera is left as it was
+					if (_current->hasFixedBase) {
+						if (_current->flags & FUCK::CameraSessionFlags::kCameraToFront)
+							MoveBaseToFront();
+						else if (_current->flags & FUCK::CameraSessionFlags::kFreshBase)
+							MoveBaseBehind();
+					}
+				}
+
+				_current->presets.Open(_current->context, _current->base == FUCK::CameraBase::kFree);
+				SetUpStart(opts);
+				HoldHead();
+				UpdateSmoothCam();
+				UpdateCinemacam();
+				UpdateTDM();
+				SyncAtomicsLocked();
+
+				beganContext = _current->context;
+				began        = true;
+				logger::info("Camera session began: {}", GetName(*_current));
+
+				// Put on the camera now, a view handed over or the start, as a client beginning after its update for the frame (SPII swapping who it
+				// shows) would otherwise have a frame drawn from where it set the camera up for its base
+				if (IsOffsetBase(_current->base) && IsBaseReady(*_current))
+					ApplyNode(lock);
+			} else if (continuedClient) {
+				if (auto* cont = Find(continuedClient)) {
+					Obstructions::Restore(cont->client);
+					ReleaseHead(*cont);
 				}
 			}
-
-			EnterBase(*_current);
-
-			// The client has set the camera up by now, so this is the pose the third-person base holds, unless it's carried on
-			if (_current->base == FUCK::CameraBase::kThirdPerson && !continued) {
-				if (auto node = camera ? camera->cameraRoot.get() : nullptr) {
-					_current->fixedTranslate = node->local.translate;
-					_current->fixedRotate    = node->local.rotate;
-					if (auto subject = GetSubject())
-						_current->fixedSubjectPos = subject->GetPosition();
-					_current->hasFixedBase   = true;
-				}
-
-				// Moved on the held base only, so the game's own camera is left as it was
-				if (_current->hasFixedBase) {
-					if (_current->flags & FUCK::CameraSessionFlags::kCameraToFront)
-						MoveBaseToFront();
-					else if (_current->flags & FUCK::CameraSessionFlags::kFreshBase)
-						MoveBaseBehind();
-				}
-			}
-
-			_current->presets.Open(_current->context, _current->base == FUCK::CameraBase::kFree);
-			SetUpStart(opts);
-			HoldHead();
-			UpdateSmoothCam();
-			UpdateCinemacam();
-			UpdateTDM();
-			SyncAtomicsLocked();
-
-			// Put on the camera now, a view handed over or the start, as a client beginning after its update for the frame (SPII swapping who it
-			// shows) would otherwise have a frame drawn from where it set the camera up for its base
-			if (IsOffsetBase(_current->base) && IsBaseReady(*_current))
-				ApplyNode();
-
-			beganContext = _current->context;
-			logger::info("Camera session began: {}", GetName(*_current));
 		}
 
-		Notify(FUCK::CameraEvent::kBegan, beganContext);
-		return true;
+		FUCKMan::GetSingleton()->RefreshGameState();
+		if (began) {
+			Notify(FUCK::CameraEvent::kBegan, beganContext);
+		}
+		return began;
 	}
 
 	void Manager::EndSession(FUCK::ICameraClient* a_client)
 	{
-		std::string context;
+		std::string          context;
+		FUCK::ICameraClient* resumedClient         = nullptr;
+		std::uint64_t        resumedSessionId      = 0;
+		bool                 needsCarriedBackApply = false;
 		{
-			std::scoped_lock lock(_lock);
-			auto             session = Find(a_client);
+			std::unique_lock<std::recursive_mutex> lock(_lock);
+			auto                                   session = Find(a_client);
 			if (!session)
 				return;
 
@@ -457,23 +588,35 @@ namespace Camera
 			context = session->context;
 
 			if (session == _current) {
-				EndCurrent(false);
+				EndCurrentLocked(false);
 			} else {
-				Remove(*session);
+				RemoveLocked(*session);
 			}
 
-			TryResume();
+			resumedClient = TryResumeLocked();
 			UpdateSmoothCam();
 			UpdateCinemacam();
 			UpdateTDM();
 			SyncAtomicsLocked();
 
-			// A camera handed back opens on the view it was left at and eases into the resumed session's own framing, put on now so no frame
-			// shows the game's
-			if (_current && _current->carriedBack) {
+			if (resumedClient && _current) {
+				resumedSessionId      = _current->id;
+				needsCarriedBackApply = _current->carriedBack;
+			}
+		}
+
+		FUCKMan::GetSingleton()->RefreshGameState();
+		if (resumedClient) {
+			resumedClient->OnCameraResumed();
+		}
+
+		// Apply handed-back camera after OnCameraResumed so callback order matches the resumed contract
+		if (needsCarriedBackApply) {
+			std::unique_lock<std::recursive_mutex> applyLock(_lock);
+			if (IsActiveLocked(resumedClient) && _current->id == resumedSessionId && _current->carriedBack) {
 				_current->carriedBack = false;
 				if (IsBaseReady(*_current))
-					ApplyNode();
+					ApplyNode(applyLock);
 			}
 		}
 
@@ -524,10 +667,10 @@ namespace Camera
 		return it != _sessions.end() ? it->get() : nullptr;
 	}
 
-	void Manager::EndCurrent(bool a_takenOver)
+	FUCK::ICameraClient* Manager::EndCurrentLocked(bool a_takenOver)
 	{
 		if (!_current)
-			return;
+			return nullptr;
 
 		Effects::Reset();
 		auto client = _current->client;
@@ -569,20 +712,19 @@ namespace Camera
 		// The current session is always the newest
 		_sessions.pop_back();
 		_current = nullptr;
+		if (_sessions.empty())
+			_heldAtBeginMask.store(0, std::memory_order_relaxed);
+		ClearPendingInput();
 		SyncAtomicsLocked();
 
-		// Lifts the session's time freeze now, in case nothing FUCK draws is open to do it
-		FUCKMan::GetSingleton()->RefreshGameState();
-
-		if (a_takenOver) {
-			client->OnCameraTakenOver();
-		}
+		return a_takenOver ? client : nullptr;
 	}
 
-	void Manager::PauseCurrent(bool a_handingOver)
+	FUCK::ICameraClient* Manager::PauseCurrentLocked(bool a_handingOver)
 	{
 		Effects::Reset();
 		auto& session = *_current;
+		auto* client  = session.client;
 		session.frontViewEase.reset();
 		session.turnBack.reset();
 
@@ -601,13 +743,14 @@ namespace Camera
 		session.freeFinal.valid = false;
 		session.paused          = true;
 		_current                = nullptr;
+		ClearPendingInput();
 		SyncAtomicsLocked();
 
 		logger::info("Camera session paused: {}", GetName(session));
-		session.client->OnCameraPaused();
+		return client;
 	}
 
-	void Manager::Remove(Session& a_session)
+	void Manager::RemoveLocked(Session& a_session)
 	{
 		auto it = std::ranges::find(_sessions, &a_session, [](const auto& a_ptr) { return a_ptr.get(); });
 		if (it == _sessions.end())
@@ -631,24 +774,28 @@ namespace Camera
 				other->continued = nullptr;
 		}
 
+		// Always restore obstructions and head tracking in case the session was paused for kContinueView
+		// and ended from inside OnCameraPaused() before handover completed
+		Obstructions::Restore(a_session.client);
+		ReleaseHead(a_session);
+
 		LeaveBase(a_session);
 		_sessions.erase(it);
+		if (_sessions.empty())
+			_heldAtBeginMask.store(0, std::memory_order_relaxed);
 		SyncAtomicsLocked();
-
-		FUCKMan::GetSingleton()->RefreshGameState();
 	}
 
-	void Manager::TryResume()
+	FUCK::ICameraClient* Manager::TryResumeLocked()
 	{
-		std::scoped_lock lock(_lock);
 		if (_current || _sessions.empty()) {
 			SyncAtomicsLocked();
-			return;
+			return nullptr;
 		}
 
 		auto& session = *_sessions.back();
 		if (!IsBaseReady(session))
-			return;
+			return nullptr;
 
 		session.paused = false;
 		_current       = &session;
@@ -660,10 +807,21 @@ namespace Camera
 		}
 		HoldHead();
 
-		FUCKMan::GetSingleton()->RefreshGameState();
-
 		logger::info("Camera session resumed: {}", GetName(session));
-		session.client->OnCameraResumed();
+		return session.client;
+	}
+
+	void Manager::TryResume()
+	{
+		FUCK::ICameraClient* resumedClient = nullptr;
+		{
+			std::scoped_lock lock(_lock);
+			resumedClient = TryResumeLocked();
+		}
+		if (resumedClient) {
+			FUCKMan::GetSingleton()->RefreshGameState();
+			resumedClient->OnCameraResumed();
+		}
 	}
 
 	bool Manager::IsBaseReady(const Session& a_session) const
@@ -708,8 +866,6 @@ namespace Camera
 		a_session.core.SetNoModifier(a_session.flags & FUCK::CameraSessionFlags::kNoModifier);
 		a_session.core.SetFollowPose(a_session.flags & FUCK::CameraSessionFlags::kFollowPose);
 		a_session.core.SetTurningEnabled(!(a_session.flags & FUCK::CameraSessionFlags::kNoTurning));
-
-		FUCKMan::GetSingleton()->RefreshGameState();
 	}
 
 	void Manager::LeaveBase(Session& a_session)
@@ -908,51 +1064,100 @@ namespace Camera
 		}
 	}
 
-	void Manager::RunControls(float a_interval)
+	void Manager::RunControls(std::unique_lock<std::recursive_mutex>& a_lock, float a_interval)
 	{
-		auto client = _current->client;
+		auto* const client    = _current->client;
+		const auto  sessionId = _current->id;
+
+		float  pendingScroll = 0.0f;
+		ImVec2 pendingDrag{ 0.0f, 0.0f };
+		{
+			std::scoped_lock accumLock(_inputAccumLock);
+			pendingScroll = std::exchange(_accumScroll, 0.0f);
+			pendingDrag   = std::exchange(_accumDrag, ImVec2{ 0.0f, 0.0f });
+		}
 
 		FUCK::CameraControlState state;
 
-		_isUpdating     = true;
-		_updateInterval = a_interval;
-		client->OnCameraUpdate(state, a_interval);
-		_isUpdating     = false;
+		_isUpdating        = true;
+		_updatingSessionId = sessionId;
+		_updateInterval    = a_interval;
+		{
+			struct UpdatingReset
+			{
+				bool&          flag;
+				std::uint64_t& id;
+				~UpdatingReset()
+				{
+					flag = false;
+					id   = 0;
+				}
+			} resetGuard{ _isUpdating, _updatingSessionId };
+			ScopedUnlock unlock(a_lock);
+			client->OnCameraUpdate(state, a_interval);
+		}
 
-		// The client may have ended its session from inside the callback
-		if (!IsActiveLocked(client))
+		// The client may have ended or replaced its session from inside the callback
+		if (!IsActiveLocked(client) || _current->id != sessionId)
 			return;
 
-		// Kept for the input hook, which decides between frames whether the controls are in use
-		_inputAllowed  = state.inputAllowed;
-		_mouseLocked   = state.mouseLocked;
-		_cameraMoves   = state.cameraMoves;
-		SyncAtomicsLocked();
+		// Query IsCameraScrollBlocked outside _lock so client callbacks can never invert frameLock
+		bool scrollBlocked = false;
+		if (pendingScroll != 0.0f && state.inputAllowed) {
+			{
+				ScopedUnlock unlock(a_lock);
+				scrollBlocked = client->IsCameraScrollBlocked();
+			}
+			if (!IsActiveLocked(client) || _current->id != sessionId)
+				return;
+		}
+		_scrollBlockedCached = scrollBlocked;
+
+		// Kept for the input hook, which reads the mirrored atomics lock-free between frames
+		_inputAllowed = state.inputAllowed;
+		_mouseLocked  = state.mouseLocked;
+		_cameraMoves  = state.cameraMoves;
+
+		std::uint8_t heldMask = _heldAtBeginMask.load(std::memory_order_relaxed);
+		if (heldMask != 0) {
+			namespace Keys = Input::Keymap;
+			for (const auto key : { Keys::kMouse_Right, Keys::kMouse_Middle, Keys::kGP_RB }) {
+				const auto bit = HeldBitForKey(key);
+				if ((heldMask & bit) != 0 && !FUCK::IsInputDown(key))
+					heldMask &= static_cast<std::uint8_t>(~bit);
+			}
+			_heldAtBeginMask.store(heldMask, std::memory_order_relaxed);
+		}
 
 		UpdatePresetHotkeys(state.inputAllowed);
-		std::erase_if(_heldAtBegin, [](std::uint32_t a_key) { return !FUCK::IsInputDown(a_key); });
+		if (pendingScroll != 0.0f) {
+			_current->core.AccumulateScroll(pendingScroll);
+		}
+		if (pendingDrag.x != 0.0f || pendingDrag.y != 0.0f) {
+			_current->core.AccumulateDrag(pendingDrag);
+		}
 		_current->core.Update(state, _config, a_interval);
+		SyncAtomicsLocked();
 	}
 
 	bool Manager::ButtonDown(std::uint32_t a_key) const
 	{
-		std::scoped_lock lock(_lock);
-		return FUCK::IsInputDown(a_key) && std::ranges::find(_heldAtBegin, a_key) == _heldAtBegin.end();
+		if (!FUCK::IsInputDown(a_key))
+			return false;
+		const auto bit = HeldBitForKey(a_key);
+		return bit == 0 || (_heldAtBeginMask.load(std::memory_order_relaxed) & bit) == 0;
 	}
 
 	bool Manager::IsBlockingInput() const
 	{
-		if (!_hasActiveSession.load(std::memory_order_relaxed))
+		if (!_hasActiveSession.load(std::memory_order_acquire))
 			return false;
 
-		std::scoped_lock lock(_lock);
-		if (!_current)
-			return false;
-
-		if (_current->flags & FUCK::CameraSessionFlags::kBlockControls)
+		const auto flags = static_cast<FUCK::CameraSessionFlags>(_activeFlags.load(std::memory_order_relaxed));
+		if (flags & FUCK::CameraSessionFlags::kBlockControls)
 			return true;
 
-		if (!_inputAllowed)
+		if (!_inputAllowedAtomic.load(std::memory_order_relaxed))
 			return false;
 
 		namespace Keys = Input::Keymap;
@@ -960,32 +1165,34 @@ namespace Camera
 		// Blocked while the camera's controls are held, so a menu underneath doesn't act on the same keys. ImGui also only gets the mouse while input is blocked.
 		// A held mouse button or RB blocks on its own, and Ctrl and Shift are then just modifiers. Right-drag and RB turn the subject, so they still block with cameraMoves off,
 		// unless the session doesn't turn it
-		const bool turns = !(_current->flags & FUCK::CameraSessionFlags::kNoTurning);
-		bool       mouse = !_mouseLocked && ((turns && ButtonDown(Keys::kMouse_Right)) || (_cameraMoves && ButtonDown(Keys::kMouse_Middle)));
+		const bool turns       = !(flags & FUCK::CameraSessionFlags::kNoTurning);
+		const bool mouseLocked = _mouseLockedAtomic.load(std::memory_order_relaxed);
+		const bool cameraMoves = _cameraMovesAtomic.load(std::memory_order_relaxed);
+		const bool mouse       = !mouseLocked && ((turns && ButtonDown(Keys::kMouse_Right)) || (cameraMoves && ButtonDown(Keys::kMouse_Middle)));
 		if (mouse || ButtonDown(Keys::kGP_RB))
 			return true;
 
-		if (!_cameraMoves)
+		if (!cameraMoves)
 			return false;
 
 		// Ctrl only when used with the camera's keys or the wheel, so other mods' Ctrl shortcuts still reach the game. With kNoModifier the keys
 		// and wheel block on their own
 		const bool ctrl = FUCK::IsModifierPressed(FUCK::Modifier::kCtrl);
-		if (!ctrl && !(_current->flags & FUCK::CameraSessionFlags::kNoModifier))
+		if (!ctrl && !(flags & FUCK::CameraSessionFlags::kNoModifier))
 			return false;
 
 		if (Input::Manager::GetSingleton()->IsWheelInBatch())
 			return true;
 
 		// Ctrl+1-9 too when they load presets
-		if (ctrl && (_current->flags & FUCK::CameraSessionFlags::kPresetHotkeys)) {
+		if (ctrl && (flags & FUCK::CameraSessionFlags::kPresetHotkeys)) {
 			for (int number = 0; number < 9; ++number) {
 				if (FUCK::IsInputDown(static_cast<std::uint32_t>(KEY::kNum1) + number))
 					return true;
 			}
 		}
 
-		if (_current->flags & FUCK::CameraSessionFlags::kNoKeyboard)
+		if (flags & FUCK::CameraSessionFlags::kNoKeyboard)
 			return false;
 
 		constexpr std::array cameraKeys{ Keys::kKB_W, Keys::kKB_A, Keys::kKB_S, Keys::kKB_D, Keys::kKB_Q, Keys::kKB_E, Keys::kKB_R, Keys::kKB_F };
@@ -994,14 +1201,14 @@ namespace Camera
 
 	bool Manager::IsDragging() const
 	{
-		if (!_hasActiveSession.load(std::memory_order_relaxed))
+		if (!_hasActiveSession.load(std::memory_order_acquire))
 			return false;
 
-		std::scoped_lock lock(_lock);
 		namespace Keys = Input::Keymap;
 
 		// Checked against the buttons too, as the core only updates once a frame
-		return _current && _inputAllowed && _current->core.IsDragging() &&
+		return _inputAllowedAtomic.load(std::memory_order_relaxed) &&
+		       _coreIsDragging.load(std::memory_order_relaxed) &&
 		       (ButtonDown(Keys::kMouse_Middle) || ButtonDown(Keys::kMouse_Right));
 	}
 
@@ -1010,7 +1217,7 @@ namespace Camera
 		if (!_hasActiveSession.load(std::memory_order_relaxed))
 			return;
 		std::scoped_lock lock(_lock);
-		if (!_isUpdating || !_current)
+		if (!_isUpdating || !_current || _current->id != _updatingSessionId)
 			return;
 
 		_current->core.Move(a_move, _config, a_device == FUCK::InputDevice::kGamepad, a_mult, _updateInterval);
@@ -1036,6 +1243,7 @@ namespace Camera
 			if (_current->startSubjectYaw) {
 				SetSubjectYaw(*_current->startSubjectYaw);
 			}
+			SyncAtomicsLocked();
 		}
 	}
 
@@ -1164,6 +1372,7 @@ namespace Camera
 			session.flags |= FUCK::CameraSessionFlags::kFrameUpperBody;
 		else
 			session.flags = static_cast<FUCK::CameraSessionFlags>(static_cast<int>(session.flags) & ~static_cast<int>(FUCK::CameraSessionFlags::kFrameUpperBody));
+		SyncAtomicsLocked();
 		session.core.Reframe(session.flags & FUCK::CameraSessionFlags::kInstantMoves);
 	}
 
@@ -1628,9 +1837,12 @@ namespace Camera
 
 		// Defer resuming a waiting session onto the main thread so scenegraph/actor writes never happen on the render thread
 		if (_hasPendingResume.load(std::memory_order_relaxed) && !_resumeTaskQueued.exchange(true, std::memory_order_acq_rel)) {
+			const auto gen = _loadGen.load(std::memory_order_acquire);
 			if (auto* task = SKSE::GetTaskInterface()) {
-				task->AddTask([this]() {
+				task->AddTask([this, gen]() {
 					_resumeTaskQueued.store(false, std::memory_order_release);
+					if (_loadGen.load(std::memory_order_acquire) != gen)
+						return;
 					TryResume();
 				});
 			} else {
@@ -1638,36 +1850,26 @@ namespace Camera
 			}
 		}
 
-		// Capture raw camera transform/FOV for kStartFromView lazily (converting to Euler angles only if BeginSession asks for it)
-		const bool hasActive = _hasActiveSession.load(std::memory_order_relaxed);
-		if (auto* camera = RE::PlayerCamera::GetSingleton(); camera && camera->cameraRoot) {
-			auto* const node = camera->cameraRoot.get();
-			std::scoped_lock lock(_lock);
-			const bool session = _current && IsOffsetBase(_current->base);
-			const bool applied = session && _current->nodeModifiedRoot == node;
-			_shownRaw.translate = applied ? _current->nodeAppliedTranslate : node->local.translate;
-			_shownRaw.rotate    = applied ? _current->nodeAppliedRotate : node->local.rotate;
-			const float held    = session ? _current->core.GetAppliedFov() : 0.0f;
-			_shownRaw.fov       = held > 0.0f ? held : Core::GetScreenFov();
-			_shownRaw.at        = std::chrono::steady_clock::now();
-			_shownRaw.by        = session ? _current->client : nullptr;
-			_shownRaw.valid     = true;
-		}
-
-		if (!hasActive)
+		// OnFrame runs under frameLock on the render thread and must never acquire _lock.
+		// Active sessions publish _shownRaw from the main thread; when idle, capture the game camera directly under _shownRawLock.
+		const bool hasActive = _hasActiveSession.load(std::memory_order_acquire);
+		if (!hasActive) {
+			if (auto* camera = RE::PlayerCamera::GetSingleton(); camera && camera->cameraRoot) {
+				auto* const node = camera->cameraRoot.get();
+				PublishShownRaw(node->local.translate, node->local.rotate, Core::GetScreenFov(), nullptr);
+			}
 			return;
+		}
 
 		const ImVec2 drag  = Input::Manager::GetSingleton()->TakeRawMouseDelta();
 		const float  wheel = ImGui::GetCurrentContext() ? ImGui::GetIO().MouseWheel : 0.0f;
 
-		std::scoped_lock lock(_lock);
-		if (!_current)
-			return;
-
-		if (wheel != 0.0f) {
-			_current->core.AccumulateScroll(wheel);
+		if (wheel != 0.0f || drag.x != 0.0f || drag.y != 0.0f) {
+			std::scoped_lock accumLock(_inputAccumLock);
+			_accumScroll += wheel;
+			_accumDrag.x += drag.x;
+			_accumDrag.y += drag.y;
 		}
-		_current->core.AccumulateDrag(drag);
 	}
 
 	// ==================================================
@@ -1688,9 +1890,10 @@ namespace Camera
 	{
 		if (!_hasActiveSession.load(std::memory_order_relaxed))
 			return;
-		std::scoped_lock lock(_lock);
+		std::unique_lock<std::recursive_mutex> lock(_lock);
 		if (!IsActiveLocked(a_client) || !IsOffsetBase(_current->base))
 			return;
+		const auto sessionId = _current->id;
 
 		// SmoothCam refuses while another plugin has the camera (a conversation camera still letting go as the session begins), so it's asked
 		// each frame until it's given, as SmoothCam places the camera itself till then
@@ -1701,11 +1904,13 @@ namespace Camera
 		HoldHead();
 		ApplySubjectPose(a_interval);
 		TurnPlayerToView(a_interval);
-		RunControls(a_interval);
-		if (IsActiveLocked(a_client)) {
-			ApplyNode(a_interval);
-			UpdateObstructions(a_interval);
-			UpdateEffects(a_interval);
+		RunControls(lock, a_interval);
+		if (IsActiveLocked(a_client) && _current->id == sessionId && IsOffsetBase(_current->base)) {
+			ApplyNode(lock, a_interval);
+			if (IsActiveLocked(a_client) && _current->id == sessionId && IsOffsetBase(_current->base)) {
+				UpdateObstructions(a_interval);
+				UpdateEffects(a_interval);
+			}
 		}
 		UpdateTDM();
 	}
@@ -1733,7 +1938,7 @@ namespace Camera
 		}
 	}
 
-	void Manager::ApplyNode(float a_interval)
+	void Manager::ApplyNode(std::unique_lock<std::recursive_mutex>& a_lock, float a_interval)
 	{
 		auto camera = RE::PlayerCamera::GetSingleton();
 		auto node   = camera ? camera->cameraRoot.get() : nullptr;
@@ -1787,14 +1992,27 @@ namespace Camera
 		// The FOV with the view it's for, as it may have been held back earlier this frame till the framing could be measured, or a pose
 		// has just landed with its own
 		session.core.ApplyFov();
-		auto* const client = session.client;
-		client->OnCameraFinalPosition(translate);
-		// Re-validate after callback in case the client ended its session re-entrantly
-		if (!IsActiveLocked(client))
+		auto* const client    = session.client;
+		const auto  sessionId = session.id;
+		{
+			ScopedUnlock unlock(a_lock);
+			client->OnCameraFinalPosition(translate);
+		}
+		// Re-validate after callback in case the client ended or replaced its session re-entrantly
+		if (!IsActiveLocked(client) || _current->id != sessionId)
 			return;
-		auto& active = *_current;
-		if (!composed && !active.hasFixedBase && active.tilt == 0.0f && translate == composedAt)
+		camera = RE::PlayerCamera::GetSingleton();
+		node   = camera ? camera->cameraRoot.get() : nullptr;
+		if (!node)
 			return;
+
+		auto&       active   = *_current;
+		const float heldFov  = active.core.GetAppliedFov();
+		const float shownFov = heldFov > 0.0f ? heldFov : Core::GetScreenFov();
+		if (!composed && !active.hasFixedBase && active.tilt == 0.0f && translate == composedAt) {
+			PublishShownRaw(node->local.translate, node->local.rotate, shownFov, client);
+			return;
+		}
 
 		active.nodeOriginalTranslate = node->local.translate;
 		active.nodeOriginalRotate    = node->local.rotate;
@@ -1808,6 +2026,7 @@ namespace Camera
 		// The whole branch, so the camera under the root moves too even when nothing else updates the scene, e.g. in a paused menu
 		RE::NiUpdateData ctx;
 		node->Update(ctx);
+		PublishShownRaw(translate, rotate, shownFov, client);
 	}
 
 	void Manager::RevertNode()
@@ -1839,7 +2058,7 @@ namespace Camera
 	{
 		if (!_hasActiveSession.load(std::memory_order_relaxed))
 			return;
-		std::scoped_lock lock(_lock);
+		std::unique_lock<std::recursive_mutex> lock(_lock);
 		if (!IsThirdPerson())
 			return;
 
@@ -1849,8 +2068,11 @@ namespace Camera
 
 		// The game has just placed the camera, replacing anything FUCK applied, so this is the new base. ApplyNode() sets the FOV again too, as
 		// a mod can change it during the game's update (ACC eases its own)
+		const auto sessionId       = _current->id;
 		_current->nodeModifiedRoot = nullptr;
-		ApplyNode();
+		ApplyNode(lock);
+		if (!IsThirdPerson() || _current->id != sessionId)
+			return;
 		MatchMovementToView(a_state);
 
 		// The animation has just set the bones again for this frame
@@ -1938,7 +2160,7 @@ namespace Camera
 	{
 		if (!_hasActiveSession.load(std::memory_order_relaxed))
 			return;
-		std::scoped_lock lock(_lock);
+		std::unique_lock<std::recursive_mutex> lock(_lock);
 		if (!IsFreeState(a_state)) {
 			if (_current) {
 				_current->freeFinal.valid = false;
@@ -1946,8 +2168,9 @@ namespace Camera
 			return;
 		}
 
-		auto&       session = *_current;
-		auto* const client  = session.client;
+		auto&       session   = *_current;
+		auto* const client    = session.client;
+		const auto  sessionId = session.id;
 		if (session.pendingPose) {
 			ApplyFreePose(a_state, *session.pendingPose);
 			session.pendingPose.reset();
@@ -1964,9 +2187,9 @@ namespace Camera
 		float interval = timer ? timer->realTimeDelta : 0.0f;
 
 		HoldHead();
-		RunControls(interval);
+		RunControls(lock, interval);
 		// Re-validate after RunControls() because OnCameraUpdate() may have ended or replaced the session
-		if (!IsActiveLocked(client) || !IsFreeState(a_state)) {
+		if (!IsActiveLocked(client) || _current->id != sessionId || !IsFreeState(a_state)) {
 			if (_current) {
 				_current->freeFinal.valid = false;
 			}
@@ -1977,6 +2200,7 @@ namespace Camera
 		active.core.Compose(active.freeBase.translate, active.freeBase.rotate, active.freeFinal.translate, active.freeFinal.rotate);
 		active.freeFinal.quat  = RE::NiQuaternion(active.freeFinal.rotate);
 		active.freeFinal.valid = true;
+		PublishShownRaw(active.freeFinal.translate, active.freeFinal.rotate, Core::GetScreenFov(), client);
 		UpdateObstructions(interval);
 		UpdateEffects(interval);
 	}
@@ -2493,7 +2717,7 @@ namespace Camera
 
 	bool Manager::IsScrollBlocked()
 	{
-		return _current && _current->client->IsCameraScrollBlocked();
+		return _scrollBlockedCached;
 	}
 
 	void Manager::RotateSubject(float a_amount)
@@ -2895,19 +3119,28 @@ namespace Camera
 			if (ImGui::ComboWithFilter("##Presets", &current, names, -1, &favourites, &favToggled, badges, &hovered) &&
 				current >= 0 && current < static_cast<int>(all.size())) {
 				const Preset selected = all[current];
-				// Defer scenegraph/actor mutations onto the main thread when invoked from the render thread
-				if (FUCKMan::GetSingleton()->IsOnMainThread()) {
-					loaded = ApplyPreset(selected);
-				} else if (auto* task = SKSE::GetTaskInterface()) {
-					session.selectedPreset = selected.name;
-					loaded                 = true;
-					task->AddTask([this, a_client, selected]() {
-						std::scoped_lock taskLock(_lock);
-						if (IsActiveLocked(a_client)) {
-							ApplyPreset(selected);
+				const bool   canApply =
+					(IsOffsetBase(session.base) && selected.offset.has_value()) ||
+					(session.base == FUCK::CameraBase::kFree && selected.free.has_value() && GetFreeState() != nullptr);
+				if (canApply) {
+					// Defer scenegraph/actor mutations onto the main thread when invoked from the render thread
+					if (FUCKMan::GetSingleton()->IsOnMainThread()) {
+						loaded = ApplyPreset(selected);
+						if (loaded)
 							LandIfInstant();
-						}
-					});
+					} else if (auto* task = SKSE::GetTaskInterface()) {
+						const auto gen         = _loadGen.load(std::memory_order_acquire);
+						const auto sessionId   = session.id;
+						session.selectedPreset = selected.name;
+						loaded                 = true;
+						task->AddTask([this, a_client, selected, gen, sessionId]() {
+							std::scoped_lock taskLock(_lock);
+							if (_loadGen.load(std::memory_order_acquire) == gen && IsActiveLocked(a_client) && _current->id == sessionId) {
+								if (ApplyPreset(selected))
+									LandIfInstant();
+							}
+						});
+					}
 				}
 			}
 			if (!favToggled.empty())
@@ -2951,8 +3184,27 @@ namespace Camera
 		save |= FUCK::Button(saveLabel);
 		_saveButtonW = FUCK::GetItemRectSize().x;
 
-		if (save && SavePreset(a_client, session.presetName, session.saveSubject)) {
-			session.presetName[0] = '\0';
+		if (save) {
+			if (FUCKMan::GetSingleton()->IsOnMainThread()) {
+				if (SavePreset(a_client, session.presetName, session.saveSubject)) {
+					session.presetName[0] = '\0';
+				}
+			} else if (auto* task = SKSE::GetTaskInterface()) {
+				const bool canCapture = IsOffsetBase(session.base) || session.pendingPose.has_value() || session.freeFinal.valid || session.freeBase.valid;
+				if (canCapture) {
+					const std::string nameCopy    = session.presetName;
+					const bool        withSubject = session.saveSubject;
+					const auto        gen         = _loadGen.load(std::memory_order_acquire);
+					const auto        sessionId   = session.id;
+					session.presetName[0]         = '\0';
+					task->AddTask([this, a_client, nameCopy, withSubject, gen, sessionId]() {
+						std::scoped_lock taskLock(_lock);
+						if (_loadGen.load(std::memory_order_acquire) == gen && IsActiveLocked(a_client) && _current->id == sessionId) {
+							SavePreset(a_client, nameCopy.c_str(), withSubject);
+						}
+					});
+				}
+			}
 		}
 
 		if (session.base == FUCK::CameraBase::kFree) {

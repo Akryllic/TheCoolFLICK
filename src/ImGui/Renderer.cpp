@@ -188,6 +188,7 @@ namespace ImGui::Renderer
 			if (shouldRender) {
 				manager->Draw(false);
 			} else {
+				GetIO().MouseDrawCursor = false;
 				manager->SyncClosedWindows();
 			}
 		}

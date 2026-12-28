@@ -180,6 +180,7 @@ namespace Hooks
 		ProcessInputQueue::s_keyboard = {};
 		ProcessInputQueue::s_rest     = {};
 		MANAGER(Input)->ClearState();
+		MANAGER(Input)->ResetCursorState();
 	}
 
 	void Install()

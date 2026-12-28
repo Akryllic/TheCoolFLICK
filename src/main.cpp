@@ -74,8 +74,8 @@ void OnInit(SKSE::MessagingInterface::Message* a_msg)
 		ModelRender::OnPreLoadGame();
 		ItemPreview::OnPreLoadGame();
 		Hooks::Journal::OnPreLoadGame();
-		Hooks::OnPreLoadGame();
 		FUCKMan::GetSingleton()->OnPreLoadGame();
+		Hooks::OnPreLoadGame();
 		{
 			std::scoped_lock lock(ImGui::Renderer::frameLock);
 			ImGui::ClearFormCaches();

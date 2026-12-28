@@ -174,11 +174,6 @@ namespace Input
 		_isBinding.store(false, std::memory_order_release);
 		_expectingSyntheticMouseMove = false;
 		_syntheticMouseMoveTime      = 0.0;
-		_cursorInit                  = std::nullopt;
-		_cursorMovie                 = nullptr;
-		_cursorHidden                = std::nullopt;
-		_cursorViewW                 = 0;
-		_cursorViewH                 = 0;
 		ReleaseGamepadClicks();
 		ReleaseMenuKeys();
 	}
@@ -213,12 +208,34 @@ namespace Input
 		return ui && ui->IsMenuOpen(RE::CursorMenu::MENU_NAME);
 	}
 
+	namespace
+	{
+		std::atomic<std::uint64_t> g_cursorGen{ 0 };
+
+		bool AnyGameMenuUsesCursor(RE::UI* a_ui)
+		{
+			if (!a_ui)
+				return false;
+			const auto cursorMenu = a_ui->GetMenu<RE::CursorMenu>();
+			for (const auto& menu : a_ui->menuStack) {
+				if (menu && menu.get() != cursorMenu.get() && menu->UsesCursor())
+					return true;
+			}
+			return false;
+		}
+	}
+
 	void Manager::ToggleCursor(bool a_enable)
 	{
 		auto* task = SKSE::GetTaskInterface();
 		if (!task)
 			return;
-		task->AddUITask([a_enable]() {
+		const auto gen = g_cursorGen.load(std::memory_order_acquire);
+		task->AddUITask([a_enable, gen]() {
+			if (g_cursorGen.load(std::memory_order_acquire) != gen)
+				return;
+			if (!a_enable && AnyGameMenuUsesCursor(RE::UI::GetSingleton()))
+				return;
 			if (auto* queue = RE::UIMessageQueue::GetSingleton()) {
 				queue->AddMessage(RE::CursorMenu::MENU_NAME,
 					a_enable ? RE::UI_MESSAGE_TYPE::kShow : RE::UI_MESSAGE_TYPE::kHide,
@@ -229,7 +246,17 @@ namespace Input
 
 	void Manager::ResetCursorState()
 	{
-		_cursorInit = std::nullopt;
+		g_cursorGen.fetch_add(1, std::memory_order_acq_rel);
+		if (_cursorInit.value_or(false) && !AnyGameMenuUsesCursor(RE::UI::GetSingleton())) {
+			if (auto* queue = RE::UIMessageQueue::GetSingleton()) {
+				queue->AddMessage(RE::CursorMenu::MENU_NAME, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+			}
+		}
+		_cursorInit   = std::nullopt;
+		_cursorMovie  = nullptr;
+		_cursorHidden = std::nullopt;
+		_cursorViewW  = 0;
+		_cursorViewH  = 0;
 	}
 
 	bool Manager::IsInputPressed(const RE::InputEvent* const* a_event, std::uint32_t a_unifiedKey)

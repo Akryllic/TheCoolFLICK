@@ -26,6 +26,8 @@ struct WindowSaveData
 	bool  collapsed = false;
 	float scale     = 1.0f;
 	float rotation  = 0.0f;
+	float opacity   = 1.0f;
+	bool  locked    = false;
 };
 
 struct ToolSaveData
@@ -204,7 +206,7 @@ void FUCKMan::LoadWorkspace()
 
 				PluginSaveData pd;
 				std::string    pBuffer;
-				if (auto err = glz::read_file_json(pd, path, pBuffer); !err) {
+				if (auto err = glz::read_file_json<glz::opts{ .error_on_unknown_keys = false }>(pd, path, pBuffer); !err) {
 					s_workspaceFiles[path] = pBuffer;
 
 					for (const auto& [toolName, toolData] : pd.tools) {
@@ -219,16 +221,25 @@ void FUCKMan::LoadWorkspace()
 						std::string key = std::format("{}|{}", pluginName, winId);
 						auto&       st  = s_windowStates[key];
 
-						if (winData.x >= 0.0f && winData.y >= 0.0f) {
-							st.pos          = { winData.x * scale, winData.y * scale };
-							st.hasLoadedPos = true;
+						if (std::isfinite(winData.x) && std::isfinite(winData.y) && winData.x >= 0.0f && winData.y >= 0.0f) {
+							const float sx = winData.x * scale;
+							const float sy = winData.y * scale;
+							if (std::isfinite(sx) && std::isfinite(sy)) {
+								st.pos          = { sx, sy };
+								st.hasLoadedPos = true;
+							}
 						}
-						if (winData.w >= 0.0f && winData.h >= 0.0f) {
-							st.size = { winData.w * scale, winData.h * scale };
+						if (std::isfinite(winData.w) && std::isfinite(winData.h) && winData.w >= 0.0f && winData.h >= 0.0f) {
+							const float sw = winData.w * scale;
+							const float sh = winData.h * scale;
+							if (std::isfinite(sw) && std::isfinite(sh))
+								st.size = { sw, sh };
 						}
 						st.isCollapsed = winData.collapsed;
-						st.scale       = std::clamp(winData.scale, kMinEditScale, kMaxEditScale);
-						st.rotation    = winData.rotation;
+						st.scale       = std::isfinite(winData.scale) ? std::clamp(winData.scale, kMinEditScale, kMaxEditScale) : 1.0f;
+						st.rotation    = std::isfinite(winData.rotation) ? std::remainder(winData.rotation, 360.0f) : 0.0f;
+						st.opacity     = std::isfinite(winData.opacity) ? std::clamp(winData.opacity, 0.0f, 1.0f) : 1.0f;
+						st.locked      = winData.locked;
 					}
 				} else {
 					s_unreadablePluginFiles.insert(pluginName);
@@ -340,7 +351,7 @@ void FUCKMan::WriteWorkspace()
 		// Nothing the user changed, so nothing to keep. The window follows its defaults
 		const bool hasPos  = st.hasLoadedPos;
 		const bool hasSize = st.size.x >= 0.0f && st.size.y >= 0.0f;
-		const bool hasEdit = std::abs(st.scale - 1.0f) > 0.001f || std::abs(st.rotation) > 0.001f;
+		const bool hasEdit = std::abs(st.scale - 1.0f) > 0.001f || std::abs(st.rotation) > 0.001f || std::abs(st.opacity - 1.0f) > 0.001f || st.locked;
 		if (!hasPos && !hasSize && !st.isCollapsed && !hasEdit)
 			continue;
 
@@ -354,6 +365,8 @@ void FUCKMan::WriteWorkspace()
 			wd.collapsed = st.isCollapsed;
 			wd.scale     = st.scale;
 			wd.rotation  = st.rotation;
+			wd.opacity   = st.opacity;
+			wd.locked    = st.locked;
 
 			pdMap[plugin].windows[winId] = wd;
 			continue;
@@ -376,6 +389,8 @@ void FUCKMan::WriteWorkspace()
 			wd.y        = st.hasLoadedPos ? st.pos.y / scale : -1.0f;
 			wd.scale    = st.scale;
 			wd.rotation = st.rotation;
+			wd.opacity  = st.opacity;
+			wd.locked   = st.locked;
 
 			pdMap[plugin].windows[winId] = wd;
 			continue;

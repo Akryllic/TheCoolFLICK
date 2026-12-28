@@ -11,6 +11,12 @@ set(sources ${sources}
 	src/FUCK-Styles.cpp
 	src/FUCK-Windows.cpp
 	src/FUCK-Workspace.cpp
+	src/HUD/HudStudio.cpp
+	src/HUD/HudStudioActions.cpp
+	src/HUD/HudStudioCanvas.cpp
+	src/HUD/HudStudioUI.cpp
+	src/HUD/ScaleformHUD.cpp
+	src/HUD/ScaleformHUDIO.cpp
 	src/ImGui/Audio.cpp
 	src/ImGui/Backend/imgui_impl_skyrim.cpp
 	src/ImGui/GameFonts.cpp

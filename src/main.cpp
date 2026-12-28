@@ -5,6 +5,9 @@
 #include "Camera/Manager.h"
 #include "Camera/Physics.h"
 
+#include "HUD/HudStudio.h"
+#include "HUD/ScaleformHUD.h"
+
 #include "ImGui/Renderer.h"
 #include "ImGui/Styles.h"
 #include "ImGui/Widgets.h"
@@ -56,6 +59,8 @@ void OnInit(SKSE::MessagingInterface::Message* a_msg)
 		Translation::Manager::GetSingleton()->BuildTranslationMap();
 		Console::Install();
 		ItemPreview::InstallMenuHooks();
+		HUD::ScaleformHUD::Install();
+		HUD::ScaleformHUD::GetSingleton()->LoadLayout();
 		Camera::Manager::InstallLateHooks();
 		Physics::OnDataLoaded();
 		ImGui::Styles::GetSingleton()->OnStyleRefresh();
@@ -75,6 +80,7 @@ void OnInit(SKSE::MessagingInterface::Message* a_msg)
 		ItemPreview::OnPreLoadGame();
 		Hooks::Journal::OnPreLoadGame();
 		FUCKMan::GetSingleton()->OnPreLoadGame();
+		HUD::ScaleformHUD::GetSingleton()->OnPreLoadGame();
 		Hooks::OnPreLoadGame();
 		{
 			std::scoped_lock lock(ImGui::Renderer::frameLock);

@@ -4,6 +4,9 @@
 
 #include "Camera/Manager.h"
 
+#include "HUD/HudStudio.h"
+#include "HUD/ScaleformHUD.h"
+
 #include "ImGui/Audio.h"
 #include "ImGui/IconsFonts.h"
 #include "ImGui/Renderer.h"
@@ -46,6 +49,8 @@ namespace
 		{ "bShowSidebarFilter",     &Config::showSidebarFilter     },
 		{ "bShowSidebarFavourites", &Config::showSidebarFavourites },
 		{ "bGroupFavourites",       &Config::groupFavourites       },
+		{ "bKeepHudVisible",        &Config::keepHudVisible        },
+		{ "bHudEditPause",          &Config::hudEditPause          },
 		{ "sSystemMenuName",        &Config::customSystemMenuName  },
 	} };
 }
@@ -120,6 +125,8 @@ void FUCKMan::UnregisterWindow(FUCK::IWindow* a_window)
 			kept.preCollapseSize = it->state->preCollapseSize;
 			kept.scale           = it->state->scale;
 			kept.rotation        = it->state->rotation;
+			kept.opacity         = it->state->opacity;
+			kept.locked          = it->state->locked;
 			*it->state           = kept;
 		}
 		EraseWindowFadeState(it->key);
@@ -601,16 +608,22 @@ void FUCKMan::UpdateGameState(const FrameUIContext* a_ctx)
 	target.hard   = apiHard;
 	target.vanity = apiVanity || MANAGER(Camera)->BlocksVanity();
 
-	const bool menuOpen = _isOpen.load(std::memory_order_acquire);
+	const bool menuOpen    = _isOpen.load(std::memory_order_acquire);
+	const bool hudEditMode = _hudEditMode.load(std::memory_order_acquire);
 
 	// Main menu state.
 	if (menuOpen) {
 		target.vanity  = true;
-		target.hideHUD = true;
-		if (_cfg.globalPauseType == PauseType::kSoft)
-			target.soft = true;
-		if (_cfg.globalPauseType == PauseType::kHard)
-			target.hard = true;
+		target.hideHUD = !(_cfg.keepHudVisible || hudEditMode);
+		if (hudEditMode) {
+			if (_cfg.hudEditPause)
+				target.soft = true;
+		} else {
+			if (_cfg.globalPauseType == PauseType::kSoft)
+				target.soft = true;
+			if (_cfg.globalPauseType == PauseType::kHard)
+				target.hard = true;
+		}
 	}
 
 	const FrameUIContext localCtx = a_ctx ? *a_ctx : QueryFrameUIContext();
@@ -692,6 +705,9 @@ void FUCKMan::OnPreLoadGame()
 	// Close the menu and clear applied engine pause/blur/HUD counters before Skyrim resets its UI state on load
 	{
 		std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+		_hudEditMode.store(false, std::memory_order_release);
+		HUD::HudStudio::GetSingleton()->OnPreLoadGame();
+		HUD::ScaleformHUD::GetSingleton()->SetUiActivity(false, false, false);
 		if (_isOpen.exchange(false, std::memory_order_acq_rel)) {
 			FUCK::AbortBinding();
 			if (_activeTool)
@@ -769,7 +785,13 @@ bool FUCKMan::ProcessAsyncInput(const RE::InputEvent* const* a_event)
 			}
 			--_windowIterDepth;
 
-			// B. Close Main Menu
+			// B. Exit HUD Edit Mode back to main menu before closing the menu completely
+			if (!handled && _hudEditMode.load(std::memory_order_acquire)) {
+				SetHudEditMode(false);
+				handled = true;
+			}
+
+			// C. Close Main Menu
 			if (!handled && _isOpen.load(std::memory_order_acquire)) {
 				Close();
 				handled = true;
@@ -1111,7 +1133,11 @@ void FUCKMan::Close()
 	if (!_isOpen.exchange(false, std::memory_order_acq_rel))
 		return;
 
+	_hudEditMode.store(false, std::memory_order_release);
 	ClearEditableInteractions();
+	HUD::HudStudio::GetSingleton()->ClearInteractions();
+	HUD::ScaleformHUD::GetSingleton()->SetUiActivity(false, false, false);
+	HUD::ScaleformHUD::GetSingleton()->FlushLayout(true);
 
 	if (_activeTool)
 		_activeTool->OnClose();
@@ -1136,6 +1162,38 @@ void FUCKMan::Toggle()
 {
 	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
 	_isOpen.load(std::memory_order_acquire) ? Close() : Open();
+}
+
+void FUCKMan::SetHudEditMode(bool a_active)
+{
+	std::scoped_lock frameGuard(ImGui::Renderer::frameLock);
+	if (a_active) {
+		if (!_isOpen.load(std::memory_order_acquire))
+			Open();
+		_hudEditMode.store(true, std::memory_order_release);
+		ImGui::PlayAudio(ImGui::Audio::kOk);
+	} else {
+		if (!_hudEditMode.exchange(false, std::memory_order_acq_rel))
+			return;
+		ClearEditableInteractions();
+		HUD::HudStudio::GetSingleton()->ClearInteractions();
+		FlushWorkspace(true);
+		HUD::ScaleformHUD::GetSingleton()->FlushLayout(true);
+		ImGui::PlayAudio(ImGui::Audio::kCancel);
+	}
+	UpdateGameState();
+}
+
+void FUCKMan::ToggleHudEditMode()
+{
+	SetHudEditMode(!_hudEditMode.load(std::memory_order_acquire));
+}
+
+void FUCKMan::SetHudEditPause(bool a_pause)
+{
+	_cfg.hudEditPause = a_pause;
+	Save();
+	UpdateGameState();
 }
 
 bool FUCKMan::OpenTool(const char* a_pluginName, const char* a_toolName)
@@ -1448,16 +1506,65 @@ void FUCKMan::Draw(bool a_passthroughOnly)
 
 	const LayoutMetrics m = CalcLayoutMetrics();
 
+	const bool menuOpen    = _isOpen.load(std::memory_order_acquire);
+	const bool hudEditMode = menuOpen && _hudEditMode.load(std::memory_order_acquire);
+
+	// Build frame snapshot of visible kEditable plugin windows for HUD Studio snapping, matching, and Inspector
+	if (!a_passthroughOnly) {
+		std::vector<HUD::EditableWindowView> editableViews;
+		if (menuOpen) {
+			for (const auto& entry : _windows) {
+				if (entry.removed || !entry.window || !entry.state || IsWindowSuppressed(entry, ctx))
+					continue;
+				const auto uflags = entry.window->GetFlags();
+				if (!(uflags & FUCK::WindowFlags::kEditable))
+					continue;
+				const bool anchorRight = (uflags & FUCK::WindowFlags::kAnchorRight) != 0;
+				const auto& st         = *entry.state;
+				const ImVec2 basePos   = st.hasLoadedPos ? st.pos : entry.window->GetDefaultPos();
+				const ImVec2 bodySz    = (st.bodySize.x > 1.0f && st.bodySize.y > 1.0f) ? st.bodySize : entry.window->GetDefaultSize();
+				const float  left      = anchorRight ? (basePos.x - bodySz.x) : basePos.x;
+
+				HUD::EditableWindowView view;
+				view.key         = entry.key;
+				view.pluginName  = entry.pluginName;
+				view.windowId    = entry.id;
+				const char* rawT = entry.window->Title();
+				view.label       = (rawT && rawT[0]) ? std::format("{} ({})", rawT, entry.pluginName) : std::format("{} ({})", entry.id, entry.pluginName);
+				view.state       = entry.state;
+				view.defaultPos  = entry.window->GetDefaultPos();
+				view.bodyMin     = { left, basePos.y };
+				view.bodyMax     = { left + bodySz.x, basePos.y + bodySz.y };
+				view.open        = entry.window->IsOpen();
+				view.scalable    = (uflags & FUCK::WindowFlags::kScalable) != 0;
+				view.rotatable   = (uflags & FUCK::WindowFlags::kRotatable) != 0;
+				view.anchorRight = anchorRight;
+				view.autoResize  = (uflags & FUCK::WindowFlags::kAutoResize) != 0;
+				editableViews.push_back(std::move(view));
+			}
+		}
+		HUD::HudStudio::GetSingleton()->BeginFrame(menuOpen, hudEditMode, editableViews);
+	}
+
 	// Belongs on the exclusive-focus panel only.
 	if (!a_passthroughOnly && (_activeTool || ShouldRender()))
 		DrawOverlays(m, ctx);
 
+	if (!a_passthroughOnly && hudEditMode)
+		HUD::HudStudio::GetSingleton()->DrawCanvasBackground(true, m.uiScale);
+
 	DrawPluginWindows(m, ctx, a_passthroughOnly, globalMouseClick);
 
-	if (a_passthroughOnly || !_isOpen.load(std::memory_order_acquire))
+	if (a_passthroughOnly || !menuOpen)
 		return;
 
+	if (hudEditMode) {
+		HUD::HudStudio::GetSingleton()->DrawOverlay(true, m.uiScale);
+		return;
+	}
+
 	DrawMainWindow(m);
+	HUD::HudStudio::GetSingleton()->DrawOverlay(false, m.uiScale);
 }
 
 // Fullscreen transparent layer for every tool's and window's RenderOverlay()
@@ -1629,10 +1736,33 @@ void FUCKMan::DrawMainWindow(const LayoutMetrics& a_m)
 					pointsDown ? ImGui::IconDirection::kDown : ImGui::IconDirection::kRight);
 			}
 
-			// 2. Close Button
-			float btnSize = a_m.titleH;
-			float xPos    = winWidth - btnSize - a_m.headerPadding - cornerInset;
+			// 2. HUD Studio Button (to the left of the Close button)
+			float btnSize  = a_m.titleH;
+			float xPos     = winWidth - btnSize - a_m.headerPadding - cornerInset;
+			float hudBtnX  = xPos - btnSize - (4.0f * a_m.uiScale);
 
+			ImGui::SetCursorPos({ hudBtnX, 0.0f });
+			ImVec2 hudBtnCursor = ImGui::GetCursorScreenPos();
+			if (ImGui::InvisibleButton("##HudStudioBtn", ImVec2(btnSize, btnSize))) {
+				SetHudEditMode(true);
+			}
+			const bool hudBtnHovered = ImGui::IsItemHovered();
+			FUCK::SetTooltip("$FUCK_HudStudio_EnterTT"_T);
+			{
+				const char* hudIcon    = ICON_FA_LAYER_GROUP;
+				float       uiFontSize = ImGui::GetStyle().FontSizeBase * a_m.uiScale;
+				ImGui::PushFont(nullptr, uiFontSize);
+				ImVec2 textSize = ImGui::CalcTextSize(hudIcon);
+				ImGui::PopFont();
+				ImVec2 textPos = {
+					hudBtnCursor.x + (btnSize - textSize.x) * 0.5f,
+					hudBtnCursor.y + (btnSize - textSize.y) * 0.5f + (1.0f * a_m.uiScale)
+				};
+				ImU32 hudColor = hudBtnHovered ? ImGui::GetColorU32(ImGuiCol_Text) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
+				ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), uiFontSize, textPos, hudColor, hudIcon);
+			}
+
+			// 3. Close Button
 			ImGui::SetCursorPos({ xPos, 0.0f });
 			ImVec2 btnCursor = ImGui::GetCursorScreenPos();
 

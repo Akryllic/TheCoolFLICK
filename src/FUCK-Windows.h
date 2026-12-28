@@ -44,6 +44,8 @@ struct WindowState
 	// kEditable: pos is the top-left corner, or top-right with kAnchorRight
 	float                   scale    = 1.0f;
 	float                   rotation = 0.0f;
+	float                   opacity  = 1.0f;
+	bool                    locked   = false;
 	ImVec2                  bodySize{};             // last frame's content size, without the edit margin
 	bool                    dragging = false;
 	FUCK::EditorResizeState resize;
@@ -62,7 +64,7 @@ struct WindowState
 	ImVec2 pressPos{ -FLT_MAX, -FLT_MAX };
 	ImVec2 pressSize{};
 
-	bool IsLayoutModified() const { return hasLoadedPos || std::abs(scale - 1.0f) > 0.001f || std::abs(rotation) > 0.001f; }
+	bool IsLayoutModified() const { return hasLoadedPos || std::abs(scale - 1.0f) > 0.001f || std::abs(rotation) > 0.001f || std::abs(opacity - 1.0f) > 0.001f || locked; }
 };
 // Maps using "PluginName|WindowId". Segmented map keeps WindowState* stable across inserts.
 inline StableStringMap<WindowState> s_windowStates;

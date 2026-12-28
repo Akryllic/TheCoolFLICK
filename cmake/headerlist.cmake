@@ -21,6 +21,8 @@ set(headers ${headers}
 	src/FUCK-Sidebar.h
 	src/FUCK-Styles.h
 	src/FUCK-Windows.h
+	src/HUD/HudStudio.h
+	src/HUD/ScaleformHUD.h
 	src/ImGui/Audio.h
 	src/ImGui/Backend/imgui_default.h
 	src/ImGui/Backend/imgui_impl_skyrim.h

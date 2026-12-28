@@ -2,6 +2,8 @@
 #include "FUCK-Man.h"
 #include "FUCK-Windows.h"
 
+#include "HUD/HudStudio.h"
+
 #include "ImGui/Audio.h"
 #include "ImGui/IconsFonts.h"
 #include "ImGui/Renderer.h"
@@ -305,6 +307,8 @@ void FUCKMan::ResetEditableLayout(WindowState& a_state)
 	a_state.hasLoadedPos = false;
 	a_state.scale        = 1.0f;
 	a_state.rotation     = 0.0f;
+	a_state.opacity      = 1.0f;
+	a_state.locked       = false;
 	a_state.pinCorner    = -1;
 	SaveWorkspace();
 }
@@ -397,8 +401,9 @@ static void PinBodyCorner(WindowState& a_state, float a_rotation)
 	a_state.hasLoadedPos = true;
 }
 
-void FUCKMan::UpdateEditableWindow(WindowState& a_state, const ImVec2& a_pos, const ImVec2& a_size, const ImVec2& a_margin, bool a_scalable, bool a_rotatable)
+void FUCKMan::UpdateEditableWindow(const std::string& a_key, WindowState& a_state, const ImVec2& a_pos, const ImVec2& a_size, const ImVec2& a_margin, bool a_scalable, bool a_rotatable)
 {
+	auto*  studio   = HUD::HudStudio::GetSingleton();
 	float  res      = FUCK::GetResolutionScale();
 	float  outline  = kEditOutline * res;
 	float  rotation = a_rotatable ? a_state.rotation : 0.0f;
@@ -406,7 +411,9 @@ void FUCKMan::UpdateEditableWindow(WindowState& a_state, const ImVec2& a_pos, co
 	ImVec2 outMax   = { a_pos.x + a_size.x - a_margin.x + outline, a_pos.y + a_size.y - a_margin.y + outline };
 	ImVec2 center   = { (outMin.x + outMax.x) * 0.5f, (outMin.y + outMax.y) * 0.5f };
 
-	bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+	bool hovered  = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+	bool selected = studio->IsPluginWindowSelected(a_key);
+	bool locked   = a_state.locked;
 
 	// Editor items sit in the margin, outside the content. Restored at the end so they don't count towards the
 	// auto-sized window, as each frame's outline would otherwise grow around the last frame's handles
@@ -415,16 +422,22 @@ void FUCKMan::UpdateEditableWindow(WindowState& a_state, const ImVec2& a_pos, co
 	ImVec2       contentIdeal = window->DC.IdealMaxPos;
 
 	bool busy        = a_state.resize.IsActive() || a_state.rotate.active || a_state.dragging;
-	auto boundsState = busy    ? FUCK::EditorBoundsState::kSelected :
-	                   hovered ? FUCK::EditorBoundsState::kHovered :
-	                             FUCK::EditorBoundsState::kNormal;
-	FUCK::DrawEditorBounds(outMin, outMax, boundsState, 2.0f, true, nullptr, rotation);
+	auto boundsState = (busy || selected) ? FUCK::EditorBoundsState::kSelected :
+	                   hovered            ? FUCK::EditorBoundsState::kHovered :
+	                                        FUCK::EditorBoundsState::kNormal;
+	FUCK::DrawEditorBounds(outMin, outMax, boundsState, (selected || busy) ? 2.0f : 1.5f, true, nullptr, rotation);
 
-	if (a_scalable) {
+	if (locked) {
+		const ImVec2 lockPos{ outMin.x + 2.0f * res, outMin.y - ImGui::GetFontSize() - outline };
+		ImGui::GetWindowDrawList()->AddText(lockPos, ImGui::GetColorU32(ImGuiCol_TextDisabled), ICON_FA_LOCK);
+	}
+
+	if (a_scalable && !locked) {
 		ImVec2 newMin, newMax;
 		auto   result = FUCK::EditorResizeHandles(outMin, outMax, a_state.resize, newMin, newMax, hovered, true, { 50.0f, 50.0f }, { 100000.0f, 100000.0f }, rotation);
 
 		if (result == FUCK::EditorHandleResult::kStarted) {
+			studio->OnPluginWindowTransformStart();
 			a_state.resizeStartScale = a_state.scale;
 
 			// Hold the body's corner rather than the outline's, as the outline sits a little outside it
@@ -453,22 +466,26 @@ void FUCKMan::UpdateEditableWindow(WindowState& a_state, const ImVec2& a_pos, co
 
 	// Reset icon above the outline's top-right, once the window has been moved, scaled or rotated
 	ImVec2 resetMin, resetMax;
-	if (a_state.IsLayoutModified()) {
+	if (a_state.IsLayoutModified() && !locked) {
 		float  rowH     = ImGui::GetFontSize();
 		ImVec2 iconSize = ImGui::CalcTextSize(ICON_FA_ARROW_ROTATE_LEFT);
 		resetMin        = { outMax.x - iconSize.x, outMin.y - outline - rowH };
 		resetMax        = { outMax.x, outMin.y - outline };
 		ImGui::SetCursorScreenPos(resetMin);
-		if (DrawResetIcon(rowH))
+		if (DrawResetIcon(rowH)) {
+			studio->OnPluginWindowTransformStart();
 			ResetEditableLayout(a_state);
+		}
 	}
 
 	// Drawn last, as it leaves the cursor after its handle
-	if (a_rotatable) {
+	if (a_rotatable && !locked) {
 		auto result = FUCK::EditorRotateHandle(outMin, outMax, center, a_state.rotate, hovered, 15.0f, rotation);
 
-		if (result == FUCK::EditorHandleResult::kStarted)
+		if (result == FUCK::EditorHandleResult::kStarted) {
+			studio->OnPluginWindowTransformStart();
 			a_state.rotateStart = a_state.rotation;
+		}
 		if (a_state.rotate.active)
 			a_state.rotation = std::remainder(a_state.rotateStart + a_state.rotate.angle, 360.0f);
 		if (result == FUCK::EditorHandleResult::kFinished)
@@ -476,28 +493,45 @@ void FUCKMan::UpdateEditableWindow(WindowState& a_state, const ImVec2& a_pos, co
 	}
 
 	// Remember where the handles are, so next frame they can take the mouse even with a window in front
-	a_state.handles = { GImGui, window->RootWindow, ImGui::GetFrameCount(), outMin, outMax, rotation, a_scalable, a_rotatable, resetMin, resetMax };
+	a_state.handles = { GImGui, window->RootWindow, ImGui::GetFrameCount(), outMin, outMax, rotation, a_scalable && !locked, a_rotatable && !locked, resetMin, resetMax };
+
+	const auto& io = ImGui::GetIO();
+
+	// Right-click opens the HUD Studio context menu (Align, Match Size, Pack, Lock, Reset)
+	if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+		studio->OnPluginWindowRightClick(a_key);
+	}
 
 	// Drag from any empty part of the window. Items and handles keep their clicks
 	bool onHandle = a_state.resize.hovered || a_state.rotate.hovered;
 	bool canDrag  = hovered && !busy && !onHandle && !ImGui::IsAnyItemHovered();
-	if (canDrag && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
-		a_state.dragging = true;
+	if (canDrag && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+		studio->OnPluginWindowClick(a_key, io.KeyShift);
+		if (!locked && !io.KeyShift) {
+			a_state.dragging = true;
+		}
+	}
 
 	if (a_state.dragging) {
-		if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-			ImVec2 delta = ImGui::GetIO().MouseDelta;
-			a_state.pos.x += delta.x;
-			a_state.pos.y += delta.y;
-			a_state.hasLoadedPos = true;
+		if (!locked && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+			if (!studio->IsGroupDragging()) {
+				if (ImGui::IsMouseDragging(ImGuiMouseButton_Left, 3.0f)) {
+					studio->OnPluginWindowDragStart(a_key);
+					studio->OnPluginWindowDragDelta(a_key, ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 0.0f), io.KeyShift, io.KeyAlt);
+				}
+			} else {
+				studio->OnPluginWindowDragDelta(a_key, io.MouseDelta, io.KeyShift, io.KeyAlt);
+			}
 		} else {
 			a_state.dragging = false;
-			SaveWorkspace();
+			if (studio->IsGroupDragging())
+				studio->OnPluginWindowDragEnd();
 		}
 	}
 
 	float nx = 0.0f, ny = 0.0f;
-	if (!a_state.dragging && FUCK::WASDNudge(nx, ny, hovered)) {
+	if (!locked && !a_state.dragging && !IsHudEditMode() && FUCK::WASDNudge(nx, ny, hovered)) {
+		studio->OnPluginWindowTransformStart();
 		a_state.pos.x += nx * res;
 		a_state.pos.y += ny * res;
 		a_state.hasLoadedPos = true;
@@ -996,7 +1030,7 @@ void FUCKMan::DrawPluginWindows(const LayoutMetrics& a_m, const FrameUIContext& 
 			}
 
 			if (isEditing) {
-				UpdateEditableWindow(winState, curPos, fullSize, editMargin, scalable, rotatable);
+				UpdateEditableWindow(entry.key, winState, curPos, fullSize, editMargin, scalable, rotatable);
 			}
 
 			if (!winState.shownAtSet) {
@@ -1004,8 +1038,12 @@ void FUCKMan::DrawPluginWindows(const LayoutMetrics& a_m, const FrameUIContext& 
 				winState.shownAtSet = true;
 			}
 
-			// Fade everything it drew this frame, chrome and content alike: a HUD manager's fade, and kFadeIn's as it opens
+			// Fade everything it drew this frame, chrome and content alike: a HUD manager's fade, user opacity, and kFadeIn
 			float alpha = hudAlpha;
+			if (editable) {
+				const float userOpacity = isEditing ? std::max(winState.opacity, 0.25f) : winState.opacity;
+				alpha *= userOpacity;
+			}
 			if (const double fade = FadeSeconds(userFlags); fade > 0.0 && winState.openedAt >= 0.0)
 				alpha *= static_cast<float>(std::clamp((ImGui::GetTime() - winState.openedAt) / fade, 0.0, 1.0));
 			if (alpha < 1.0f) {

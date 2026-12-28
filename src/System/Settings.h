@@ -26,6 +26,8 @@ public:
 	std::string GetDefaultStylePath() const { return Core.GetConfigDirectory() + "defaultstyle.ini"; }
 	std::string GetToolsPath() const        { return Core.GetConfigDirectory() + "tools"; }
 	std::string GetWorkspacePath() const    { return Core.GetConfigDirectory() + "workspace.json"; }
+	std::string GetHudLayoutPath() const    { return Core.GetConfigDirectory() + "hud_layout.json"; }
+	std::string GetHudPresetsPath() const   { return Core.GetConfigDirectory() + "hud_presets"; }
 
 	const char* GetLegacyFontsPath() const  { return legacyFontsPath; }
 	const char* GetCSFontsPath() const      { return csFontsPath; }

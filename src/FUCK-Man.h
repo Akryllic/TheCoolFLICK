@@ -45,6 +45,8 @@ public:
 		bool                 showSidebarFilter{ true };
 		bool                 showSidebarFavourites{ true };
 		bool                 groupFavourites{ true };
+		bool                 keepHudVisible{ false };
+		bool                 hudEditPause{ true };
 		std::string          currentFont{ "Default" };
 		std::string          customSystemMenuName{ "$FUCK_Title" };
 	};
@@ -161,6 +163,13 @@ public:
 	void Close();
 	void Toggle();
 	bool OpenTool(const char* a_pluginName, const char* a_toolName);  // Opens on a tool, or changes to it if already open
+
+	// --- HUD Studio Mode ---
+	bool IsHudEditMode() const { return _hudEditMode.load(std::memory_order_acquire); }
+	void SetHudEditMode(bool a_active);
+	void ToggleHudEditMode();
+	bool GetHudEditPause() const { return _cfg.hudEditPause; }
+	void SetHudEditPause(bool a_pause);
 
 	// --- Settings & State ---
 	void LoadSettings(const CSimpleIniA& a_ini);
@@ -389,7 +398,7 @@ private:
 	void           DrawMainWindow(const LayoutMetrics& a_m);
 
 	void DrawPluginWindows(const LayoutMetrics& a_m, const FrameUIContext& a_ctx, bool a_passthroughOnly, bool a_globalMouseClick);
-	void UpdateEditableWindow(WindowState& a_state, const ImVec2& a_pos, const ImVec2& a_size, const ImVec2& a_margin, bool a_scalable, bool a_rotatable);
+	void UpdateEditableWindow(const std::string& a_key, WindowState& a_state, const ImVec2& a_pos, const ImVec2& a_size, const ImVec2& a_margin, bool a_scalable, bool a_rotatable);
 	void ResetEditableLayout(WindowState& a_state);
 	bool DrawResetIcon(float a_rowHeight);
 
@@ -480,6 +489,7 @@ private:
 
 	FUCK::ITool*      _activeTool      = nullptr;
 	std::atomic<bool> _isOpen{ false };
+	std::atomic<bool> _hudEditMode{ false };
 	std::atomic<bool> _overConsole{ false };
 	bool              _workspaceLoaded = false;
 

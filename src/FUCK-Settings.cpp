@@ -144,6 +144,17 @@ void SettingsTool::Draw()
 			}
 			FUCK::SetTooltip("$FUCK_Settings_PauseDesc"_T);
 
+			if (FUCK::Checkbox("$FUCK_Settings_KeepHudVisible"_T, &manager->_cfg.keepHudVisible, true, true)) {
+				manager->Save();
+				manager->RefreshGameState();
+			}
+			FUCK::SetTooltip("$FUCK_Settings_KeepHudVisibleTT"_T);
+
+			if (FUCK::Button(std::format("{} {}", ICON_FA_LAYER_GROUP, "$FUCK_HudStudio_Open"_T).c_str())) {
+				manager->SetHudEditMode(true);
+			}
+			FUCK::SetTooltip("$FUCK_HudStudio_EnterTT"_T);
+
 			FUCK::Header("$FUCK_Settings_SystemMenu"_T);
 
 			const char* injectTypes[]    = { "$FUCK_Settings_InjectYes"_T, "$FUCK_Settings_InjectControllerOnly"_T, "$FUCK_Settings_InjectNo"_T };

@@ -3,4 +3,5 @@
 namespace Hooks::Journal
 {
 	void Install();
+	void OnPreLoadGame();
 }

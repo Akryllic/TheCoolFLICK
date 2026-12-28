@@ -20,12 +20,15 @@ namespace Console
 				queue->AddMessage(RE::Console::MENU_NAME, RE::UI_MESSAGE_TYPE::kHide, nullptr);
 			}
 
+			auto* log = RE::ConsoleLog::GetSingleton();
 			if (!manager->IsOpen()) {
 				manager->Toggle();
-				RE::ConsoleLog::GetSingleton()->Print("$FUCK_Console_Opened"_T);
+				if (log)
+					log->Print("$FUCK_Console_Opened"_T);
 			} else {
 				manager->Toggle();
-				RE::ConsoleLog::GetSingleton()->Print("$FUCK_Console_Closed"_T);
+				if (log)
+					log->Print("$FUCK_Console_Closed"_T);
 			}
 
 			return true;

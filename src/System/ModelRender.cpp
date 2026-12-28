@@ -148,18 +148,50 @@ namespace ModelRender
 			return { DirectX::PackedVector::XMConvertHalfToFloat(h[0]), DirectX::PackedVector::XMConvertHalfToFloat(h[1]), DirectX::PackedVector::XMConvertHalfToFloat(h[2]) };
 		}
 
-		// Whether a position is three floats rather than four halves: what follows it starts 12 bytes on or more
+		// POD-only SEH copy helper with zero C++ objects or locks inside __try so /EHsc never skips destructors on AV
+		__declspec(noinline) bool SafeCopyBytes(void* a_dst, const void* a_src, std::size_t a_bytes) noexcept
+		{
+			if (a_bytes == 0)
+				return true;
+			if (!a_dst || !a_src)
+				return false;
+			__try {
+				std::memcpy(a_dst, a_src, a_bytes);
+				return true;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return false;
+			}
+		}
+
+		// Skyrim encodes the actual vertex stride (in 4-byte units) in the low nibble of VertexDesc.
+		// CommonLib's VertexDesc::GetSize() always adds 16 bytes for VF_VERTEX even on half-precision meshes (8 bytes).
+		std::uint32_t VertexStride(RE::BSGraphics::VertexDesc a_desc)
+		{
+			const auto encoded = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(a_desc) & 0xFu) * 4u;
+			if (encoded != 0)
+				return encoded;
+			auto size = a_desc.GetSize();
+			if (a_desc.HasFlag(RE::BSGraphics::Vertex::Flags::VF_VERTEX) &&
+				!a_desc.HasFlag(RE::BSGraphics::Vertex::Flags::VF_FULLPREC) && size >= 8u) {
+				size -= 8u;
+			}
+			return size;
+		}
+
+		// Whether a position is three floats rather than four halves: VF_FULLPREC set, or what follows it starts 12 bytes on or more
 		bool FullPrecision(RE::BSGraphics::VertexDesc a_desc, std::uint32_t a_offset)
 		{
-			using V                     = RE::BSGraphics::Vertex;
-			std::uint32_t next          = a_desc.GetSize();
+			using V = RE::BSGraphics::Vertex;
+			if (a_desc.HasFlag(V::Flags::VF_FULLPREC))
+				return true;
+			std::uint32_t      next     = VertexStride(a_desc);
 			const V::Attribute others[] = { V::VA_TEXCOORD0, V::VA_TEXCOORD1, V::VA_NORMAL, V::VA_BINORMAL, V::VA_COLOR, V::VA_SKINNING, V::VA_EYEDATA };
 			for (const auto attr : others) {
 				const auto off = a_desc.GetAttributeOffset(attr);
 				if (off > a_offset && off < next)
 					next = off;
 			}
-			return next - a_offset >= 12;
+			return next >= a_offset && (next - a_offset) >= 12u;
 		}
 
 		// FaceGen's morphed positions, which stand in for the buffer's own on a head. Copied out under the shape's own lock, as the
@@ -172,10 +204,13 @@ namespace ModelRender
 				return {};
 			auto&               data = dynamic->GetDynamicTrishapeRuntimeData();
 			RE::BSSpinLockGuard held(data.lock);
-			if (!data.dynamicData || data.dataSize < a_count * sizeof(DirectX::XMFLOAT4))
+			const std::size_t   bytes = static_cast<std::size_t>(a_count) * sizeof(DirectX::XMFLOAT4);
+			if (!data.dynamicData || data.dataSize < bytes)
 				return {};
-			const auto* first = static_cast<const DirectX::XMFLOAT4*>(data.dynamicData);
-			return { first, first + a_count };
+			std::vector<DirectX::XMFLOAT4> out(a_count);
+			if (!SafeCopyBytes(out.data(), data.dynamicData, bytes))
+				return {};
+			return out;
 		}
 
 		// Match the part and its vertex ordering before borrowing positions from the source.
@@ -183,14 +218,23 @@ namespace ModelRender
 		{
 			if (a_target.vertexCount != a_source.vertexCount || a_target.numPartitions != a_source.numPartitions)
 				return false;
+			std::vector<std::uint16_t> targetTris;
+			std::vector<std::uint16_t> sourceTris;
 			for (std::uint32_t i = 0; i < a_target.numPartitions; ++i) {
 				const auto& target = a_target.partitions[i];
 				const auto& source = a_source.partitions[i];
 				if (target.triangles != source.triangles)
 					return false;
-				if (target.triangles && (!target.triList || !source.triList ||
-					!std::equal(target.triList, target.triList + target.triangles * 3u, source.triList)))
-					return false;
+				if (target.triangles) {
+					const std::size_t count = static_cast<std::size_t>(target.triangles) * 3u;
+					targetTris.resize(count);
+					sourceTris.resize(count);
+					if (!target.triList || !source.triList ||
+						!SafeCopyBytes(targetTris.data(), target.triList, count * sizeof(std::uint16_t)) ||
+						!SafeCopyBytes(sourceTris.data(), source.triList, count * sizeof(std::uint16_t)) ||
+						targetTris != sourceTris)
+						return false;
+				}
 			}
 			return true;
 		}
@@ -227,16 +271,20 @@ namespace ModelRender
 			if (!desc.HasFlag(RE::BSGraphics::Vertex::Flags::VF_VERTEX))
 				return {};
 
-			const auto stride = desc.GetSize();
+			const auto stride = VertexStride(desc);
 			const auto offset = desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_POSITION);
 			const bool full   = FullPrecision(desc, offset);
-			if (offset >= stride || stride - offset < (full ? 3 * sizeof(float) : 3 * sizeof(std::uint16_t)))
+			if (stride == 0 || offset >= stride || stride - offset < (full ? 3u * sizeof(float) : 3u * sizeof(std::uint16_t)))
+				return {};
+
+			std::vector<std::uint8_t> rawBytes(static_cast<std::size_t>(a_count) * stride);
+			if (!SafeCopyBytes(rawBytes.data(), buffer->rawVertexData, rawBytes.size()))
 				return {};
 
 			std::vector<DirectX::XMFLOAT4> positions;
 			positions.reserve(a_count);
 			for (std::uint32_t i = 0; i < a_count; ++i) {
-				const auto p = ReadPosition(buffer->rawVertexData + static_cast<std::size_t>(i) * stride, offset, full);
+				const auto p = ReadPosition(rawBytes.data() + static_cast<std::size_t>(i) * stride, offset, full);
 				positions.emplace_back(p.x, p.y, p.z, 0.0f);
 			}
 			return positions;
@@ -426,42 +474,84 @@ namespace ModelRender
 			std::vector<Vertex>        vertices;
 			std::vector<std::uint32_t> indices;
 			std::vector<std::uint32_t> uses(bones.size());  // vertices each bone leads, so a model space normal map turns with the head
+
+			struct PartitionData
+			{
+				const RE::BSGraphics::TriShape* buff = nullptr;
+				std::vector<std::uint16_t>      tris;
+				std::uint32_t                   maxVertex = 0;
+			};
+
+			// Copy partition index lists safely and fall back to partitions[0].buffData for shared SSE skin buffers
+			auto* const                sharedBuff = a_skin.numPartitions > 0 ? a_skin.partitions[0].buffData : nullptr;
+			std::vector<PartitionData> partList;
+			partList.reserve(a_skin.numPartitions);
+			std::unordered_map<const RE::BSGraphics::TriShape*, std::uint32_t> buffVertexCount;
+
 			for (std::uint32_t pi = 0; pi < a_skin.numPartitions; ++pi) {
 				auto& p    = a_skin.partitions[pi];
-				auto* buff = p.buffData;
+				auto* buff = p.buffData ? p.buffData : sharedBuff;
 				if (!buff || !buff->rawVertexData || !p.triList || p.triangles == 0)
 					continue;
 
+				PartitionData pd;
+				pd.buff = buff;
+				pd.tris.resize(static_cast<std::size_t>(p.triangles) * 3u);
+				if (!SafeCopyBytes(pd.tris.data(), p.triList, pd.tris.size() * sizeof(std::uint16_t)))
+					continue;
+
+				for (const auto idx : pd.tris)
+					pd.maxVertex = std::max<std::uint32_t>(pd.maxVertex, static_cast<std::uint32_t>(idx) + 1u);
+
+				auto& needed = buffVertexCount[buff];
+				needed       = std::max(needed, pd.maxVertex);
+				partList.push_back(std::move(pd));
+			}
+
+			// Pose each distinct vertex buffer once so partitions sharing buffData do not duplicate and re-skin vertices
+			std::unordered_map<const RE::BSGraphics::TriShape*, std::pair<std::uint32_t, std::uint32_t>> uploadedBuffs;
+			for (const auto& pd : partList) {
+				auto* buff = pd.buff;
+				if (uploadedBuffs.contains(buff))
+					continue;
+
 				using F                    = RE::BSGraphics::Vertex::Flags;
-				const std::uint32_t stride = buff->vertexDesc.GetSize();
+				const std::uint32_t stride = VertexStride(buff->vertexDesc);
 				const bool          hasPos = buff->vertexDesc.HasFlag(F::VF_VERTEX);
-				const bool          hasUV  = buff->vertexDesc.HasFlag(F::VF_UV);
-				const bool          hasNrm = buff->vertexDesc.HasFlag(F::VF_NORMAL);
-				const bool          hasCol = buff->vertexDesc.HasFlag(F::VF_COLORS);
-				if (stride == 0 || (!hasPos && dynamic.empty()))
+				const auto          posOffset  = buff->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_POSITION);
+				const auto          uvOffset   = buff->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0);
+				const auto          nrmOffset  = buff->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_NORMAL);
+				const auto          skinOffset = buff->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_SKINNING);
+				const auto          colOffset  = buff->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_COLOR);
+				const bool          full       = hasPos && FullPrecision(buff->vertexDesc, posOffset);
+				const bool          validPos   = hasPos && posOffset + (full ? 12u : 6u) <= stride;
+				const bool          hasUV      = buff->vertexDesc.HasFlag(F::VF_UV) && uvOffset + 4u <= stride;
+				const bool          hasNrm     = buff->vertexDesc.HasFlag(F::VF_NORMAL) && nrmOffset + 3u <= stride;
+				const bool          hasCol     = buff->vertexDesc.HasFlag(F::VF_COLORS) && colOffset + 4u <= stride;
+				const bool          skinned    = buff->vertexDesc.HasFlag(F::VF_SKINNED) && !bones.empty() && skinOffset + 12u <= stride;
+				if (stride == 0 || (!validPos && dynamic.empty())) {
+					uploadedBuffs.emplace(buff, std::pair<std::uint32_t, std::uint32_t>{ 0u, 0u });
 					continue;
+				}
 
-				const auto posOffset  = buff->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_POSITION);
-				const auto uvOffset   = buff->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0);
-				const auto nrmOffset  = buff->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_NORMAL);
-				const auto skinOffset = buff->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_SKINNING);
-				const auto colOffset  = buff->vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_COLOR);
-				const bool full       = hasPos && FullPrecision(buff->vertexDesc, posOffset);
-				const bool skinned    = buff->vertexDesc.HasFlag(F::VF_SKINNED) && !bones.empty();
-
-				// As many vertices as the triangles use, never more than the buffer or the morphs hold
-				std::uint32_t count = 0;
-				for (std::uint32_t t = 0; t < p.triangles * 3u; ++t)
-					count = std::max<std::uint32_t>(count, p.triList[t] + 1u);
-				count = std::min(count, a_skin.vertexCount);
-				if (!hasPos)
+				std::uint32_t count = std::min(buffVertexCount[buff], a_skin.vertexCount);
+				if (!validPos)
 					count = std::min(count, static_cast<std::uint32_t>(dynamic.size()));
-				if (count == 0)
+				if (count == 0) {
+					uploadedBuffs.emplace(buff, std::pair<std::uint32_t, std::uint32_t>{ 0u, 0u });
 					continue;
+				}
+
+				std::vector<std::uint8_t> rawBytes(static_cast<std::size_t>(count) * stride);
+				if (!SafeCopyBytes(rawBytes.data(), buff->rawVertexData, rawBytes.size())) {
+					uploadedBuffs.emplace(buff, std::pair<std::uint32_t, std::uint32_t>{ 0u, 0u });
+					continue;
+				}
 
 				const auto base = static_cast<std::uint32_t>(vertices.size());
+				vertices.reserve(vertices.size() + count);
 				for (std::uint32_t i = 0; i < count; ++i) {
-					const auto*  v   = buff->rawVertexData + static_cast<std::size_t>(i) * stride;
+					const auto*  v   = rawBytes.data() + static_cast<std::size_t>(i) * stride;
 					RE::NiPoint3 raw = i < dynamic.size() ? RE::NiPoint3{ dynamic[i].x, dynamic[i].y, dynamic[i].z } : ReadPosition(v, posOffset, full);
 
 					// Four half-float weights then four bone indices, into the whole skin's bones rather than the partition's
@@ -507,8 +597,17 @@ namespace ModelRender
 						ReadColour(v, colOffset, takesColour, out);
 					vertices.push_back(out);
 				}
-				for (std::uint32_t t = 0; t < p.triangles * 3u; ++t)
-					indices.push_back(base + (p.triList[t] < count ? p.triList[t] : 0u));
+				uploadedBuffs.emplace(buff, std::pair<std::uint32_t, std::uint32_t>{ base, count });
+			}
+
+			for (const auto& pd : partList) {
+				const auto it = uploadedBuffs.find(pd.buff);
+				if (it == uploadedBuffs.end() || it->second.second == 0)
+					continue;
+				const auto [base, count] = it->second;
+				indices.reserve(indices.size() + pd.tris.size());
+				for (const auto idx : pd.tris)
+					indices.push_back(base + (idx < count ? idx : 0u));
 			}
 			const auto lead = std::ranges::max_element(uses);
 			SetTurn(lead != uses.end() && *lead > 0 ? bones[lead - uses.begin()] : a_part.transform, a_out);
@@ -526,13 +625,15 @@ namespace ModelRender
 
 			auto*               vb     = reinterpret_cast<ID3D11Buffer*>(data->vertexBuffer);
 			auto*               ib     = reinterpret_cast<ID3D11Buffer*>(data->indexBuffer);
-			const std::uint32_t stride = rt.vertexDesc.GetSize();
+			const std::uint32_t stride = VertexStride(rt.vertexDesc);
 			if (stride == 0)
 				return false;
 
-			const auto readBack = [&](ID3D11Buffer* a_buffer, std::vector<std::uint8_t>& a_out) {
+			const auto readBack = [&](ID3D11Buffer* a_buffer, std::vector<std::uint8_t>& a_outBytes) {
 				D3D11_BUFFER_DESC desc{};
 				a_buffer->GetDesc(&desc);
+				if (desc.ByteWidth == 0)
+					return false;
 				desc.Usage          = D3D11_USAGE_STAGING;
 				desc.BindFlags      = 0;
 				desc.MiscFlags      = 0;
@@ -544,7 +645,7 @@ namespace ModelRender
 				D3D11_MAPPED_SUBRESOURCE mapped{};
 				if (FAILED(a_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
 					return false;
-				a_out.assign(static_cast<const std::uint8_t*>(mapped.pData), static_cast<const std::uint8_t*>(mapped.pData) + desc.ByteWidth);
+				a_outBytes.assign(static_cast<const std::uint8_t*>(mapped.pData), static_cast<const std::uint8_t*>(mapped.pData) + desc.ByteWidth);
 				a_context->Unmap(staging.Get(), 0);
 				return true;
 			};
@@ -559,17 +660,20 @@ namespace ModelRender
 
 			using F              = RE::BSGraphics::Vertex::Flags;
 			const bool hasPos    = rt.vertexDesc.HasFlag(F::VF_VERTEX);
-			const bool hasUV     = rt.vertexDesc.HasFlag(F::VF_UV);
-			const bool hasNrm    = rt.vertexDesc.HasFlag(F::VF_NORMAL);
 			const auto posOffset = rt.vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_POSITION);
 			const auto uvOffset  = rt.vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0);
 			const auto nrmOffset = rt.vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_NORMAL);
-			const bool hasCol    = rt.vertexDesc.HasFlag(F::VF_COLORS);
 			const auto colOffset = rt.vertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_COLOR);
 			const bool full      = hasPos && FullPrecision(rt.vertexDesc, posOffset);
+			const bool validPos  = hasPos && posOffset + (full ? 12u : 6u) <= stride;
+			const bool hasUV     = rt.vertexDesc.HasFlag(F::VF_UV) && uvOffset + 4u <= stride;
+			const bool hasNrm    = rt.vertexDesc.HasFlag(F::VF_NORMAL) && nrmOffset + 3u <= stride;
+			const bool hasCol    = rt.vertexDesc.HasFlag(F::VF_COLORS) && colOffset + 4u <= stride;
 			const bool takes     = TakesVertexColours(a_part.geometry);
-			if (!hasPos)
+			if (!validPos)
 				count = std::min(count, static_cast<std::uint32_t>(dynamic.size()));
+			if (count == 0)
+				return false;
 
 			std::vector<Vertex> vertices(count);
 			for (std::uint32_t i = 0; i < count; ++i) {
@@ -716,17 +820,6 @@ namespace ModelRender
 			return ok;
 		}
 
-		// A model is someone else's memory, so a bad one is skipped rather than taking the game down
-		__declspec(noinline) bool ExtractOneSEH(ID3D11Device* a_device, ID3D11DeviceContext* a_context, const Part* a_part, Mesh* a_out,
-			RE::NiNode* a_source, const RE::BSFixedString& a_referenceBone, bool* a_usedSource)
-		{
-			__try {
-				return ExtractOne(a_device, a_context, *a_part, *a_out, a_source, a_referenceBone, *a_usedSource);
-			} __except (EXCEPTION_EXECUTE_HANDLER) {
-				return false;
-			}
-		}
-
 		// ---- a face's tint, built from its layers ------------------------
 
 		constexpr std::uint32_t kTintSize = 512;
@@ -757,8 +850,18 @@ namespace ModelRender
 				logger::warn("RenderModel: no tint mask at {}", path);
 				return nullptr;
 			}
-			std::vector<std::uint8_t> data(stream.stream->totalSize);
+			const auto              totalSize        = stream.stream->totalSize;
+			constexpr std::uint64_t kMaxTintMaskBytes = 64ull * 1024ull * 1024ull;
+			if (totalSize == 0 || totalSize > kMaxTintMaskBytes) {
+				logger::warn("RenderModel: invalid tint mask size ({} bytes) for {}", totalSize, path);
+				return nullptr;
+			}
+			std::vector<std::uint8_t> data(static_cast<std::size_t>(totalSize));
 			stream.read(data.data(), static_cast<std::uint32_t>(data.size()));
+			if (stream.lastError != RE::BSResource::ErrorCode::kNone || stream.tell() < static_cast<std::uint32_t>(data.size())) {
+				logger::warn("RenderModel: short read on tint mask {}", path);
+				return nullptr;
+			}
 
 			DirectX::ScratchImage loaded, plain, sized;
 			if (FAILED(DirectX::LoadFromDDSMemory(data.data(), data.size(), DirectX::DDS_FLAGS_NONE, nullptr, loaded))) {
@@ -967,9 +1070,11 @@ float4 EffectPS(VS_OUT i)
     }
     c *= i.Colour;
     if (UseFalloff) {
-        float d  = dot(i.Normal, i.Normal) > 1e-8 ? abs(dot(normalize(i.Normal), normalize(EyePos - i.World))) : 1.0;
-        float k  = abs(FalloffData.y - FalloffData.x) > 0.0001 ? saturate((d - FalloffData.x) / (FalloffData.y - FalloffData.x)) : 0.0;
-        c.a     *= lerp(FalloffData.z, FalloffData.w, k);
+        float3 rawEv = EyePos - i.World;
+        float3 ev    = dot(rawEv, rawEv) > 1e-12 ? normalize(rawEv) : float3(0.0, 1.0, 0.0);
+        float d      = dot(i.Normal, i.Normal) > 1e-8 ? abs(dot(normalize(i.Normal), ev)) : 1.0;
+        float k      = abs(FalloffData.y - FalloffData.x) > 0.0001 ? saturate((d - FalloffData.x) / (FalloffData.y - FalloffData.x)) : 0.0;
+        c.a         *= lerp(FalloffData.z, FalloffData.w, k);
     }
     float a = saturate(c.a * MaterialAlpha);
     if (a <= AlphaCutoff) discard;
@@ -1034,7 +1139,8 @@ float4 ModelPS(VS_OUT i, bool front : SV_IsFrontFace) : SV_Target
     // other. By its normals rather than its winding, which the meshes don't agree on, and a little past edge on, as normals blended
     // across a triangle dip below it at the silhouette. A solid shape's far side is hidden by its near side, so it's kept, as a stray
     // normal would cut a hole in it
-    float3 view = normalize(EyePos - i.World);
+    float3 rawView = EyePos - i.World;
+    float3 view    = dot(rawView, rawView) > 1e-12 ? normalize(rawView) : float3(0.0, 1.0, 0.0);
     if ((Blended || UseAlpha) && !TwoSided && dot(i.Normal, view) < -0.15) discard;
 
     // A model space normal map, stored as XZY, unless it faces away from the camera where the mesh doesn't. Only a two-sided
@@ -1052,9 +1158,10 @@ float4 ModelPS(VS_OUT i, bool front : SV_IsFrontFace) : SV_Target
     float3 n    = g * side;
     float  shine = 1.0;
     if (UseNormalMap == 1) {
-        float3 m  = NormalMap.Sample(Samp, i.UV).xzy * 2.0 - 1.0;
-        float3 mn = normalize(float3(dot(Turn[0].xyz, m), dot(Turn[1].xyz, m), dot(Turn[2].xyz, m)));
-        n         = dot(mn, view) < -0.2 ? n : mn;
+        float3 m    = NormalMap.Sample(Samp, i.UV).xzy * 2.0 - 1.0;
+        float3 mRaw = float3(dot(Turn[0].xyz, m), dot(Turn[1].xyz, m), dot(Turn[2].xyz, m));
+        float3 mn   = dot(mRaw, mRaw) > 1e-8 ? normalize(mRaw) : n;
+        n           = dot(mn, view) < -0.2 ? n : mn;
     } else if (UseNormalMap == 2) {
         // Shaped on the mesh's own side, then turned with it, as a leaf's back is the front's relief seen from behind. Where it shines
         // is in its alpha, as the game's specular takes it
@@ -1065,14 +1172,16 @@ float4 ModelPS(VS_OUT i, bool front : SV_IsFrontFace) : SV_Target
         shine     = m.a;
     }
     // A studio's key, fill, top, and rim, as Fitting Room's cards have always been lit
-    float3 key   = normalize(LightDir);
-    float3 fill  = normalize(float3(-key.x * 0.75, key.y * 0.25, key.z * 0.55 + 0.25));
-    float3 rimD  = normalize(float3(0.46, -0.36, 0.72));
-    float  keyL  = saturate(dot(n, key));
+    float3 key     = dot(LightDir, LightDir) > 1e-12 ? normalize(LightDir) : float3(0.0, 1.0, 0.0);
+    float3 fill    = normalize(float3(-key.x * 0.75, key.y * 0.25, key.z * 0.55 + 0.25));
+    float3 rimD    = normalize(float3(0.46, -0.36, 0.72));
+    float  keyL    = saturate(dot(n, key));
     // Hair takes the light round its strands, as the game's hair shader softens it, so a normal-mapped strand's far half isn't dark
-    float  wrap  = UseTint ? saturate(dot(n, key) * 0.5 + 0.5) : saturate(dot(n, key) * 0.65 + 0.35);
-    float  top   = saturate(n.z * 0.5 + 0.5);
-    float  spec  = pow(saturate(dot(n, normalize(key + view))), max(SpecularPower, 8.0)) * SpecularStrength * shine * (0.35 + keyL * 0.65);
+    float  wrap    = UseTint ? saturate(dot(n, key) * 0.5 + 0.5) : saturate(dot(n, key) * 0.65 + 0.35);
+    float  top     = saturate(n.z * 0.5 + 0.5);
+    float3 hv      = key + view;
+    float3 halfVec = dot(hv, hv) > 1e-12 ? normalize(hv) : n;
+    float  spec    = pow(saturate(dot(n, halfVec)), max(SpecularPower, 8.0)) * SpecularStrength * shine * (0.35 + keyL * 0.65);
     float  rim   = pow(1.0 - saturate(dot(n, view)), 2.2) * 0.12 * saturate(dot(n, rimD) * 0.55 + 0.45);
     float  light = Ambient + wrap * 0.56 + saturate(dot(n, fill)) * 0.30 + top * 0.08 + rim;
     float3 lit   = c.rgb * light + spec;
@@ -1133,7 +1242,12 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 			ComPtr<ID3D11SamplerState>      sampler;
 			bool                            failed = false;
 		};
-		Pipeline g_pipe;
+		// Heap-allocated so D3D11 COM objects are never released under the Windows loader lock at DLL_PROCESS_DETACH
+		Pipeline& Pipe()
+		{
+			static auto* pipe = new Pipeline;
+			return *pipe;
+		}
 
 		// One set of targets a size, kept for the next picture that size, as portraits and cards each come in their own
 		struct Targets
@@ -1144,7 +1258,11 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 			std::uint32_t                  size = 0;
 		};
 		constexpr std::size_t kTargetSizesKept = 3;
-		std::vector<Targets>  g_targets;  // the most recently used last
+		std::vector<Targets>& TargetCache()
+		{
+			static auto* targets = new std::vector<Targets>;
+			return *targets;
+		}
 
 		ComPtr<ID3DBlob> Compile(const char* a_entry, const char* a_profile)
 		{
@@ -1159,7 +1277,7 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 		// Made once, and given up on for the session if it fails, so a broken setup doesn't retry every frame
 		bool EnsurePipeline(ID3D11Device* a_device)
 		{
-			auto& p = g_pipe;
+			auto& p = Pipe();
 			if (p.vs || p.failed)
 				return !p.failed;
 			p.failed = true;
@@ -1193,7 +1311,7 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 			rs.DepthClipEnable = TRUE;
 			if (FAILED(a_device->CreateRasterizerState(&rs, p.raster.GetAddressOf())))
 				return false;
-			// One-sided shapes culled by their winding, as the game culls them, keeping the side a triangle's (b - a) x (c - a) faces,
+			// One-sided shapes culled by their winding, as the game culls them, keeping the side a triangle's (b-a) x (c-a) faces,
 			// the side its exported normals face. With Frame's right-handed view and projection that side reaches the target wound
 			// counter-clockwise, which D3D counts as the back with FrontCounterClockwise off, so it's the front that's culled here: culling
 			// the back left only hair's insides, no eyes, and the nose. An open one-sided shape's far side isn't hidden by its near side
@@ -1243,9 +1361,10 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 
 		Targets* EnsureTargets(ID3D11Device* a_device, std::uint32_t a_size)
 		{
-			if (const auto it = std::ranges::find(g_targets, a_size, &Targets::size); it != g_targets.end()) {
-				std::rotate(it, it + 1, g_targets.end());
-				return &g_targets.back();
+			auto& targets = TargetCache();
+			if (const auto it = std::ranges::find(targets, a_size, &Targets::size); it != targets.end()) {
+				std::rotate(it, it + 1, targets.end());
+				return &targets.back();
 			}
 
 			Targets t;
@@ -1265,10 +1384,10 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 				return nullptr;
 			t.size = a_size;
 
-			if (g_targets.size() >= kTargetSizesKept)
-				g_targets.erase(g_targets.begin());
-			g_targets.push_back(std::move(t));
-			return &g_targets.back();
+			if (targets.size() >= kTargetSizesKept)
+				targets.erase(targets.begin());
+			targets.push_back(std::move(t));
+			return &targets.back();
 		}
 
 		// The game's pipeline as it was, put back after, every reference it handed over let go
@@ -1434,7 +1553,7 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 		bool Draw(ID3D11Device* a_device, ID3D11DeviceContext* a_ctx, const std::vector<Mesh>& a_meshes, const Params& a_base, std::uint32_t a_pixels,
 			std::uint32_t a_supersample, bool a_transparent, std::uint8_t* a_rgba)
 		{
-			auto&               p      = g_pipe;
+			auto&               p      = Pipe();
 			const std::uint32_t ss     = Supersample(a_pixels, a_supersample);
 			const std::uint32_t size   = a_pixels * ss;
 			Targets*            target = EnsurePipeline(a_device) ? EnsureTargets(a_device, size) : nullptr;
@@ -1637,7 +1756,9 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 		void Write(Request a_request, std::vector<std::uint8_t> a_rgba)
 		{
 			static auto* writer = new Writer;
+			// Release all engine scenegraph references before crossing onto the detached writer thread
 			a_request.model.reset();
+			a_request.geometrySource.reset();
 			{
 				std::scoped_lock held(writer->lock);
 				writer->jobs.push_back({ std::move(a_request), std::move(a_rgba) });
@@ -1649,6 +1770,7 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 
 		std::mutex          g_lock;
 		std::deque<Request> g_pending;
+		std::atomic<bool>   g_hasPending{ false };
 
 		// The thread FUCK draws on, which DrawMeshes is taken on alone, as it draws with the game's own context
 		std::atomic<DWORD> g_renderThread{ 0 };
@@ -1661,21 +1783,51 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 	{
 		std::scoped_lock lock(g_lock);
 		g_pending.push_back(std::move(a_request));
+		g_hasPending.store(true, std::memory_order_release);
+	}
+
+	void OnPreLoadGame()
+	{
+		std::deque<Request> dropped;
+		{
+			std::scoped_lock lock(g_lock);
+			dropped.swap(g_pending);
+			g_hasPending.store(false, std::memory_order_release);
+		}
+		for (auto& request : dropped) {
+			request.model.reset();
+			request.geometrySource.reset();
+			Finish(request, false);
+		}
 	}
 
 	void OnFrame(ID3D11Device* a_device, ID3D11DeviceContext* a_context)
 	{
 		g_renderThread.store(::GetCurrentThreadId(), std::memory_order_relaxed);
 
+		if (!g_hasPending.load(std::memory_order_acquire))
+			return;
+		if (!a_device || !a_context)
+			return;
+
 		const auto start = std::chrono::steady_clock::now();
 		for (bool first = true; first || std::chrono::steady_clock::now() - start < kFrameBudget; first = false) {
 			Request request;
 			{
 				std::scoped_lock lock(g_lock);
-				if (g_pending.empty())
+				if (g_pending.empty()) {
+					g_hasPending.store(false, std::memory_order_release);
 					return;
+				}
 				request = std::move(g_pending.front());
 				g_pending.pop_front();
+				if (g_pending.empty())
+					g_hasPending.store(false, std::memory_order_release);
+			}
+
+			if (!request.model || std::abs(request.model->world.scale) < 1e-6f) {
+				Finish(request, false);
+				continue;
 			}
 
 			std::vector<Part> parts;
@@ -1692,12 +1844,12 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 			for (const auto& part : parts) {
 				Mesh mesh;
 				bool usedPart = false;
-				if (!ExtractOneSEH(a_device, a_context, &part, &mesh, source, referenceBone, &usedPart)) {
+				if (!ExtractOne(a_device, a_context, part, mesh, source, referenceBone, usedPart)) {
 					if (!source)
 						continue;
 					mesh     = {};
 					usedPart = false;
-					if (!ExtractOneSEH(a_device, a_context, &part, &mesh, nullptr, referenceBone, &usedPart))
+					if (!ExtractOne(a_device, a_context, part, mesh, nullptr, referenceBone, usedPart))
 						continue;
 				}
 				// A see-through layer whose texture isn't there, which would draw as a solid patch of its tint, e.g. a beard over the
@@ -1974,12 +2126,12 @@ float4 BackdropPS(BG_OUT i) : SV_Target
 		if (!device || !context || !a_request.meshes || a_request.meshCount == 0 || !a_request.rgba || a_request.pixels == 0 || a_request.pixels > 4096)
 			return false;
 
-		// Stepped through by the caller's own size, so a later MeshDraw's options don't throw an older caller's array out. A size this
-		// version never had isn't a MeshDraw it knows, e.g. one built before MeshDraw carried its size
-		const std::uint32_t stride = a_request.meshes[0].size;
-		if (stride != sizeof(FUCK::MeshDraw)) {
+		// Stepped through by the caller's own size, so older and newer MeshDraw layouts stay ABI-compatible
+		const std::uint32_t     stride           = a_request.meshes[0].size;
+		constexpr std::uint32_t kMinMeshDrawSize = static_cast<std::uint32_t>(offsetof(FUCK::MeshDraw, indexCount) + sizeof(std::uint32_t));
+		if (stride < kMinMeshDrawSize || stride > 4096u) {
 			static std::once_flag said;
-			std::call_once(said, [stride] { logger::warn("DrawMeshes: a MeshDraw of {} bytes isn't one this FUCK knows, so refused", stride); });
+			std::call_once(said, [stride] { logger::warn("DrawMeshes: a MeshDraw of {} bytes isn't valid, so refused", stride); });
 			return false;
 		}
 		const auto* bytes = reinterpret_cast<const std::uint8_t*>(a_request.meshes);

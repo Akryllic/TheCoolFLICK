@@ -2,7 +2,7 @@
 
 void Settings::LoadINI(const char* a_path, const INIFunc a_func, bool a_generate)
 {
-	if (!a_path || a_path[0] == '\0')
+	if (!a_path || a_path[0] == '\0' || !a_func)
 		return;
 
 	CSimpleIniA ini;
@@ -12,8 +12,9 @@ void Settings::LoadINI(const char* a_path, const INIFunc a_func, bool a_generate
 	p.make_preferred();
 	auto pathStr = p.string();
 
-	if (a_generate) {
-		fs::create_directories(p.parent_path());
+	std::error_code ec;
+	if (a_generate && !p.parent_path().empty()) {
+		fs::create_directories(p.parent_path(), ec);
 	}
 
 	SI_Error rc = ini.LoadFile(pathStr.c_str());
@@ -32,8 +33,8 @@ void Settings::LoadINI(const char* a_path, const INIFunc a_func, bool a_generate
 
 		if (a_generate) {
 			if (ini.IsEmpty()) {
-				if (fs::exists(p)) {
-					fs::remove(p);
+				if (fs::exists(p, ec) && !ec) {
+					fs::remove(p, ec);
 				}
 				std::lock_guard<std::mutex> lock(GetSingleton()->trackingMutex);
 				GetSingleton()->trackedINIs.erase(pathStr);

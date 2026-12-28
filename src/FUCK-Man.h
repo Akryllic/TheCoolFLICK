@@ -123,6 +123,11 @@ public:
 	bool ProcessAsyncInput(const RE::InputEvent* const* a_event);
 
 	void SetMainThreadId(std::uint32_t a_id) { _mainThreadId.store(a_id, std::memory_order_relaxed); }
+	bool IsOnMainThread() const
+	{
+		const auto id = _mainThreadId.load(std::memory_order_relaxed);
+		return id != 0 && id == ::GetCurrentThreadId();
+	}
 	void PublishImGuiCaptureState();
 	void GetCachedImGuiCapture(bool& a_kbd, bool& a_mouse, bool& a_text) const;
 	void OnPreLoadGame();

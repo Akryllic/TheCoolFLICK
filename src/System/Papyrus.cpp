@@ -8,26 +8,29 @@ namespace Papyrus
 
 	bool ToggleMenu(RE::StaticFunctionTag*)
 	{
-		FUCKMan::GetSingleton()->Toggle();
-		return true;
+		if (auto* task = SKSE::GetTaskInterface()) {
+			task->AddTask([]() { FUCKMan::GetSingleton()->Toggle(); });
+			return true;
+		}
+		return false;
 	}
 
 	bool OpenMenu(RE::StaticFunctionTag*)
 	{
-		auto* man = FUCKMan::GetSingleton();
-		if (!man->IsOpen()) {
-			man->Toggle();
+		if (auto* task = SKSE::GetTaskInterface()) {
+			task->AddTask([]() { FUCKMan::GetSingleton()->Open(); });
+			return true;
 		}
-		return true;
+		return false;
 	}
 
 	bool CloseMenu(RE::StaticFunctionTag*)
 	{
-		auto* man = FUCKMan::GetSingleton();
-		if (man->IsOpen()) {
-			man->Toggle();
+		if (auto* task = SKSE::GetTaskInterface()) {
+			task->AddTask([]() { FUCKMan::GetSingleton()->Close(); });
+			return true;
 		}
-		return true;
+		return false;
 	}
 
 	bool IsMenuOpen(RE::StaticFunctionTag*)
@@ -37,6 +40,9 @@ namespace Papyrus
 
 	bool Register(RE::BSScript::IVirtualMachine* a_vm)
 	{
+		if (!a_vm)
+			return false;
+
 		a_vm->RegisterFunction("ToggleMenu", ScriptName, ToggleMenu);
 		a_vm->RegisterFunction("OpenMenu", ScriptName, OpenMenu);
 		a_vm->RegisterFunction("CloseMenu", ScriptName, CloseMenu);

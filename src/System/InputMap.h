@@ -7,8 +7,9 @@ namespace Input::Keymap
 
 	// VR wands get their own range: their raw ids (1-36) would otherwise alias
 	// keyboard scan codes in the unified key space (a held trigger, id 33, looked
-	// like a held "F" key). Above kMaxMacros and the custom thumbstick slots.
-	inline constexpr std::uint32_t kVRBase = 512;
+	// like a held "F" key). Placed well above kGPBase (266) + gamepad offsets (~547)
+	// and custom thumbstick slots so VR and gamepad codes never collide.
+	inline constexpr std::uint32_t kVRBase = 0x2000;
 
 	static constexpr std::uint32_t kKB_Q = static_cast<std::uint32_t>(KEY::kQ);
 	static constexpr std::uint32_t kKB_W = static_cast<std::uint32_t>(KEY::kW);
@@ -281,22 +282,17 @@ namespace Input::Keymap
 		}
 	}
 
-	// faking this with keyboard inputs, since ImGUI doesn't support DirectInput
 	inline std::pair<ImGuiKey, bool> ToImGuiKey(GAMEPAD_ORBIS a_key)
 	{
 		switch (a_key) {
-		// Move / Tweak / Resize Window (in Windowing mode)
 		case GAMEPAD_ORBIS::kUp:
-			return { ImGuiKey_UpArrow, false };
-		// Move / Tweak / Resize Window (in Windowing mode)
+			return { ImGuiKey_GamepadDpadUp, false };
 		case GAMEPAD_ORBIS::kDown:
-			return { ImGuiKey_DownArrow, false };
-		// Move / Tweak / Resize Window (in Windowing mode)
+			return { ImGuiKey_GamepadDpadDown, false };
 		case GAMEPAD_ORBIS::kLeft:
-			return { ImGuiKey_LeftArrow, false };
-		// Move / Tweak / Resize Window (in Windowing mode)
+			return { ImGuiKey_GamepadDpadLeft, false };
 		case GAMEPAD_ORBIS::kRight:
-			return { ImGuiKey_RightArrow, false };
+			return { ImGuiKey_GamepadDpadRight, false };
 
 		case GAMEPAD_ORBIS::kPS3_Start:
 			return { ImGuiKey_GamepadStart, false };
@@ -307,18 +303,14 @@ namespace Input::Keymap
 		case GAMEPAD_ORBIS::kPS3_R3:
 			return { ImGuiKey_GamepadR3, false };
 
-		// Tweak Slower / Focus Previous (in Windowing mode)
 		case GAMEPAD_ORBIS::kPS3_LB:
 			return { ImGuiKey_GamepadL1, false };
-		// Tweak Faster / Focus Next (in Windowing mode)
 		case GAMEPAD_ORBIS::kPS3_RB:
-			return { ImGuiKey_NavKeyboardTweakFast, false };
-		// Activate / Open / Toggle / Tweak
+			return { ImGuiKey_GamepadR1, false };
 		case GAMEPAD_ORBIS::kPS3_A:
-			return { ImGuiKey_Enter, false };
-		// Cancel / Close / Exit
+			return { ImGuiKey_GamepadFaceDown, false };
 		case GAMEPAD_ORBIS::kPS3_B:
-			return { ImGuiKey_Escape, false };
+			return { ImGuiKey_GamepadFaceRight, false };
 
 		case GAMEPAD_ORBIS::kPS3_X:
 			return { ImGuiKey_GamepadFaceLeft, false };

@@ -36,6 +36,9 @@ namespace ModelRender
 
 	void OnFrame(ID3D11Device* a_device, ID3D11DeviceContext* a_context);
 
+	// Drains queued requests before a save loads so stale scenegraph pointers are released on the main thread
+	void OnPreLoadGame();
+
 	// A caller's own meshes drawn at once with the same look, for FUCK::DrawMeshes(). On the render thread only, and refused off it once
 	// FUCK has drawn a frame. The meshes are stepped through by the first one's size
 	bool DrawMeshes(const FUCK::MeshDrawRequest& a_request);

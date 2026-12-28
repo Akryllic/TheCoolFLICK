@@ -33,7 +33,7 @@ namespace Hotkeys
 
 	bool Manager::ProcessInput(const RE::InputEvent* const* a_event)
 	{
-		if (!enabled)
+		if (!enabled.load(std::memory_order_acquire))
 			return false;
 
 		// Block global toggle from triggering if ANY widget is actively binding

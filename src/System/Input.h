@@ -66,11 +66,15 @@ namespace Input
 		bool IsInputPressed(const RE::InputEvent* const* a_event, std::uint32_t a_unifiedKey);
 		bool IsInputReleased(const RE::InputEvent* const* a_event, std::uint32_t a_unifiedKey);
 
-		// --- Rebinding API ---
+		// Rebinding API
 		void             StartBinding(std::uint32_t a_currentKey, std::int32_t a_currentMod1, std::int32_t a_currentMod2, bool a_disallowModifiers = false);
 		FUCK::BindResult UpdateBinding(const RE::InputEvent* const* a_event, std::uint32_t* outKey, std::int32_t* outMod1, std::int32_t* outMod2);
-		bool             IsBinding() const { return _rebindCtx.active; }
-		void             AbortBinding() { _rebindCtx.Reset(); }
+		bool             IsBinding() const { return _isBinding.load(std::memory_order_acquire); }
+		void             AbortBinding()
+		{
+			_rebindCtx.Reset();
+			_isBinding.store(false, std::memory_order_release);
+		}
 		FUCK::BindResult GetInputBind(const RE::InputEvent* const* a_event, std::uint32_t* outKey, std::int32_t* outMod1, std::int32_t* outMod2);
 
 		bool        UpdateManagedHotkey(const RE::InputEvent* const* a_event, FUCK::ManagedHotkey& h);
@@ -84,13 +88,13 @@ namespace Input
 		float       GetAnalogInput(std::uint32_t a_unifiedKey) const;
 		bool        IsModifierPressed(FUCK::Modifier a_modifier) const;
 		static bool IsUnifiedModifier(std::uint32_t a_unifiedKey);
-		bool        IsCursorMovedByJoystick() const { return _cursorMovedByJoystick; }
+		bool        IsCursorMovedByJoystick() const { return _cursorMovedByJoystick.load(std::memory_order_relaxed); }
 
 		// The game cursor's size against ImGui's own arrow, for ImGuiStyle::MouseCursorScale
-		float GetCursorScale() const { return _cursorScale; }
+		float GetCursorScale() const { return _cursorScale.load(std::memory_order_relaxed); }
 
 		// The wheel turned in the input being processed, as it has no held state
-		bool IsWheelInBatch() const { return _wheelInBatch; }
+		bool IsWheelInBatch() const { return _wheelInBatch.load(std::memory_order_relaxed); }
 
 		// The mouse's own movement since last taken, in cursor pixels. Unlike the cursor it doesn't stop at the screen's edge
 		ImVec2 TakeRawMouseDelta();
@@ -109,15 +113,17 @@ namespace Input
 
 		bool CheckModifiersStrict(const std::uint32_t* mods, size_t count, std::int32_t req1, std::int32_t req2, std::uint32_t primaryKey) const;
 
-		DEVICE _inputDevice{ DEVICE::kNone };
-		DEVICE _lastInputDevice{ DEVICE::kNone };
+		std::atomic<DEVICE> _inputDevice{ DEVICE::kNone };
+		DEVICE              _lastInputDevice{ DEVICE::kNone };
 
-		RebindContext _rebindCtx;
+		RebindContext       _rebindCtx;
+		std::atomic<bool>   _isBinding{ false };
 
 		std::optional<bool> _cursorInit{ std::nullopt };
-		bool                _cursorMovedByJoystick{ false };
+		std::atomic<bool>   _cursorMovedByJoystick{ false };
 		bool                _expectingSyntheticMouseMove{ false };
-		float               _cursorScale{ 1.0f };
+		double              _syntheticMouseMoveTime{ 0.0 };
+		std::atomic<float>  _cursorScale{ 1.0f };
 
 		// The cursor movie last read and what it was set to, so it's only touched when something changed, as reading it every input frame
 		// walks its display list while another mod may be rebuilding it
@@ -132,7 +138,7 @@ namespace Input
 
 		mutable std::shared_mutex _dataLock;
 		Map<std::uint32_t, float> _keyStateCache;
-		bool                      _wheelInBatch{ false };
+		std::atomic<bool>         _wheelInBatch{ false };
 		ImVec2                    _rawMouseDelta{ 0.0f, 0.0f };
 
 		std::vector<Context> _contexts;

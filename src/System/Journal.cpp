@@ -147,20 +147,30 @@ namespace Hooks::Journal
 
 	// Opens FUCK once the Journal has closed. Opening while it's still fading out leaves it on the stack,
 	// where FUCK pauses it mid-close and it keeps the game's input
+	static bool s_waitingForJournalClose = false;
+
+	static void CancelOpenWhenJournalCloses()
+	{
+		if (std::exchange(s_waitingForJournalClose, false)) {
+			FUCKMan::GetSingleton()->RemoveMenuListener(&s_waitingForJournalClose);
+		}
+	}
+
 	static void OpenWhenJournalCloses()
 	{
-		static bool s_waiting = false;
-		if (s_waiting)
+		if (s_waitingForJournalClose)
 			return;
-		s_waiting = true;
+		s_waitingForJournalClose = true;
 
-		FUCKMan::GetSingleton()->AddMenuListener(&s_waiting, [](const char* a_menu, bool a_opening, void* a_userdata) {
+		FUCKMan::GetSingleton()->AddMenuListener(&s_waitingForJournalClose, [](const char* a_menu, bool a_opening, void* a_userdata) {
 			if (a_opening || RE::JournalMenu::MENU_NAME != a_menu)
 				return;
 
 			FUCKMan::GetSingleton()->RemoveMenuListener(a_userdata);
 			*static_cast<bool*>(a_userdata) = false;
-			SKSE::GetTaskInterface()->AddTask([]() { FUCKMan::GetSingleton()->Open(); });
+			if (auto* task = SKSE::GetTaskInterface()) {
+				task->AddTask([]() { FUCKMan::GetSingleton()->Open(); });
+			}
 		});
 	}
 
@@ -385,9 +395,14 @@ namespace Hooks::Journal
 				return;
 		}
 
+		struct ReentrancyGuard
+		{
+			bool& flag;
+			~ReentrancyGuard() { flag = false; }
+		};
 		running = true;
+		ReentrancyGuard guard{ running };
 		s_setSaveDisabled(a_params);
-		running = false;
 	}
 
 	// Each time the Journal opens, as it's made afresh with the game's own callback
@@ -517,8 +532,10 @@ namespace Hooks::Journal
 		if (arraySize == 0)
 			return;
 
-		const char* menuName = FUCK::Translate(manager->GetSystemMenuName());
-		SetInjectedName(menuName);
+		// Preserve the already injected name while Journal stays open so live setting changes do not desync removal or clicks
+		const char* activeName = s_fuckButtonInjected && !s_injectedMenuName.empty()
+		                             ? s_injectedMenuName.c_str()
+		                             : FUCK::Translate(manager->GetSystemMenuName());
 
 		// Determine menu version
 		bool isSafeMenu = page.HasMember("UpdateIndices");
@@ -528,13 +545,15 @@ namespace Hooks::Journal
 		bool          replaced = false;
 		std::uint32_t quitIdx  = arraySize - 1;
 
-		// 2. SCAN LIST - Check for duplicates, locate $QUIT, and optionally replace $HELP
+		// Scan list for duplicates, locate $QUIT, and optionally replace $HELP
 		for (std::uint32_t i = 0; i < arraySize; ++i) {
 			RE::GFxValue element, textVal;
 			if (entryList.GetElement(i, &element) && element.IsObject() && element.GetMember("text", &textVal) && textVal.IsString()) {
 				std::string_view textStr(textVal.GetString());
 
-				if (textStr == menuName) {
+				if (textStr == activeName) {
+					if (!s_fuckButtonInjected)
+						SetInjectedName(activeName);
 					s_fuckButtonInjected = true;
 					return;
 				}
@@ -547,18 +566,21 @@ namespace Hooks::Journal
 				if (!isSafeMenu && !injectSettings && manager->GetReplaceHelpMenu() && textStr == "$HELP") {
 					RE::GFxValue newEntry;
 					a_movieView->CreateObject(&newEntry);
-					newEntry.SetMember("text", menuName);
+					newEntry.SetMember("text", activeName);
 					entryList.SetElement(i, newEntry);
 					replaced = true;
 				}
 			}
 		}
 
-		// 3. INJECT ENTRY - If we didn't replace $HELP, inject our new entry
+		// Record the injected name only once we actually place or replace the entry
+		SetInjectedName(activeName);
+
+		// Inject entry if we did not replace $HELP
 		if (!replaced) {
 			RE::GFxValue newEntry;
 			a_movieView->CreateObject(&newEntry);
-			newEntry.SetMember("text", menuName);
+			newEntry.SetMember("text", activeName);
 
 			if (!injectSettings) {
 				// Above $QUIT. The newer page works out its buttons' places again, and the older one has its button presses and the
@@ -656,7 +678,7 @@ namespace Hooks::Journal
 		}
 
 		if (removed) {
-			UpdateListVisuals(a_movieView, listObj, arraySize - 1, injectSettings);
+			UpdateListVisuals(a_movieView, listObj, entryList.GetArraySize(), injectSettings);
 			listObj.Invoke("InvalidateData", nullptr, nullptr, 0);
 		}
 		s_fuckButtonInjected = false;
@@ -669,10 +691,11 @@ namespace Hooks::Journal
 
 		static RE::UI_MESSAGE_RESULTS thunk(RE::JournalMenu* a_this, RE::UIMessage& a_message)
 		{
-			if (a_message.type == RE::UI_MESSAGE_TYPE::kHide) {
+			if (a_message.type == RE::UI_MESSAGE_TYPE::kHide || a_message.type == RE::UI_MESSAGE_TYPE::kForceHide) {
 				s_fuckButtonInjected = false;
+				s_injectedMenuName.clear();
 				ResetCompat();
-				s_journalMenuOpen    = false;
+				s_journalMenuOpen = false;
 				return func(a_this, a_message);
 			}
 
@@ -699,6 +722,16 @@ namespace Hooks::Journal
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
+
+	void OnPreLoadGame()
+	{
+		CancelOpenWhenJournalCloses();
+		s_fuckButtonInjected = false;
+		s_injectedMenuName.clear();
+		ResetCompat();
+		JournalMenu_ProcessMessage::s_journalMenuOpen = false;
+		JournalMenu_ProcessMessage::s_showEntry       = false;
+	}
 
 	void Install()
 	{

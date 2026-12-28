@@ -50,7 +50,7 @@ namespace Hooks
 			if (cmd == userEvents->screenshot || cmd == userEvents->console)
 				return true;
 
-			// Game menu passthrough — only relevant when a kCloseOnGameMenu window is open
+			// Game menu passthrough when a kCloseOnGameMenu window is open
 			if (a_allowGameMenus) {
 				return cmd == userEvents->tweenMenu  || cmd == userEvents->journal        ||
 				       cmd == userEvents->map        || cmd == userEvents->quickMap       ||
@@ -63,6 +63,9 @@ namespace Hooks
 
 		static void FilterButton(RE::ButtonEvent* a_btn, const Block& a_block, bool a_allowGameMenus)
 		{
+			if (!a_btn->HasIDCode())
+				return;
+
 			auto&          rd     = a_btn->GetRuntimeData();
 			const uint32_t device = static_cast<uint32_t>(a_btn->GetDevice());
 			const uint32_t id     = a_btn->GetIDCode();
@@ -149,7 +152,8 @@ namespace Hooks
 				s_keyboard.Set(!consoleOpen && (manager->IsKeyboardBlocked() || consumed));
 
 				if (a_events && *a_events) {
-					const bool allowGameMenus = !manager->IsOpen() && manager->HasWindowWithFlag(FUCK::WindowFlags::kCloseOnGameMenu) && !ImGui::GetIO().WantTextInput;
+					const bool wantText       = ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput;
+					const bool allowGameMenus = !manager->IsOpen() && manager->HasWindowWithFlag(FUCK::WindowFlags::kCloseOnGameMenu) && !wantText;
 
 					for (auto iter = *a_events; iter; iter = iter->next) {
 						const auto& block = iter->GetDevice() == RE::INPUT_DEVICE::kKeyboard ? s_keyboard : s_rest;
@@ -168,6 +172,15 @@ namespace Hooks
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
+
+	void OnPreLoadGame()
+	{
+		std::scoped_lock lock(ImGui::Renderer::frameLock);
+		ProcessInputQueue::s_blockedKeys.clear();
+		ProcessInputQueue::s_keyboard = {};
+		ProcessInputQueue::s_rest     = {};
+		MANAGER(Input)->ClearState();
+	}
 
 	void Install()
 	{

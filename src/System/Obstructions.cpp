@@ -39,7 +39,11 @@ namespace
 
 	// ----- What's hidden -----
 
+	std::mutex  g_lock;
 	const void* owner = nullptr;  // whose hiding it is, a camera session's client or a plugin
+
+	constexpr int         kMaxSceneDepth   = 64;
+	constexpr std::size_t kMaxFlameEntries = 512;
 
 	struct Hidden
 	{
@@ -114,7 +118,16 @@ namespace
 			return std::nullopt;
 		}
 
-		const auto& frustum = worldCamera->GetRuntimeData2().viewFrustum;
+		RE::NiFrustum frustum{};
+		if (REL::Module::IsVR()) {
+			const auto& eyes = worldCamera->GetVRRuntimeData().eyeFrustums;
+			if (eyes.empty()) {
+				return std::nullopt;
+			}
+			frustum = eyes[0];
+		} else {
+			frustum = worldCamera->GetRuntimeData2().viewFrustum;
+		}
 		if (frustum.fRight <= 0.0f || frustum.fTop <= 0.0f) {
 			return std::nullopt;
 		}
@@ -410,7 +423,7 @@ namespace
 		shape.min = ref.GetBoundMin();
 		shape.max = ref.GetBoundMax();
 		shape.isBox = shape.max.x - shape.min.x >= 1.0f || shape.max.y - shape.min.y >= 1.0f || shape.max.z - shape.min.z >= 1.0f;
-		if (!shape.isBox) {
+		if (!shape.isBox || std::abs(root.world.scale) < 1e-6f) {
 			const auto& sphere = root.worldBound;
 			return sphere.radius > 0.0f ? SphereAt(sphere.center, sphere.radius) : SphereAt(root.world.translate, EFFECT_RADIUS);
 		}
@@ -421,7 +434,7 @@ namespace
 			shape.corners[i] = root.world * corner;
 		}
 		shape.toLocal = root.world.Invert();
-		shape.scale = root.world.scale > 0.0f ? root.world.scale : 1.0f;
+		shape.scale = std::abs(root.world.scale);
 		const RE::NiPoint3 extent = (shape.max - shape.min) * shape.scale;
 		shape.size = std::max({ extent.x, extent.y, extent.z });
 		return shape;
@@ -464,15 +477,11 @@ namespace
 
 	// ----- The sight lines cast against collision -----
 
-	// Everything with collision on the line from a to b, nearest first, as each hit's reference (nullptr for the ground)
+	// Everything with collision on the line from a to b, nearest first, as each hit's reference (nullptr for the ground).
+	// Caller must hold world.worldLock for reading.
 	template <class Fn>
-	void CastRay(RE::bhkWorld& world, RE::CFilter filter, const RE::NiPoint3& from, const RE::NiPoint3& to, Fn onHit)
+	void CastRayLocked(RE::hkpWorld& havok, RE::CFilter filter, const RE::NiPoint3& from, const RE::NiPoint3& to, Fn onHit)
 	{
-		auto* havok = world.GetWorld1();
-		if (!havok) {
-			return;
-		}
-
 		const float scale = RE::bhkWorld::GetWorldScale();
 		RE::NiPoint3 start = from;
 		for (int i = 0; i < RAY_HITS; ++i) {
@@ -488,10 +497,7 @@ namespace
 			input.filterInfo = filter;
 
 			RE::hkpWorldRayCastOutput output;
-			{
-				RE::BSReadLockGuard lock(world.worldLock);
-				havok->CastRay(input, output);
-			}
+			havok.CastRay(input, output);
 			if (!output.HasHit()) {
 				return;
 			}
@@ -510,12 +516,17 @@ namespace
 		std::vector<RE::TESObjectREFR*> all;  // both, once each, to check what stands further off than the search reaches
 	};
 
-	SightHits CastSightLines(RE::Actor* subject, const View& view, const Body& body)
+	SightHits CastSightLines(RE::Actor* subject, const View& view, const Body& body, bool needWide)
 	{
 		SightHits sight;
+		if (body.targets.empty()) {
+			return sight;
+		}
 		auto* cell = subject->GetParentCell();
 		auto* world = cell ? cell->GetbhkWorld() : nullptr;
-		if (!world) {
+		auto* havok = world ? world->GetWorld1() : nullptr;
+		auto* collisionFilter = RE::bhkCollisionFilter::GetSingleton();
+		if (!world || !havok || !collisionFilter) {
 			return sight;
 		}
 
@@ -527,7 +538,7 @@ namespace
 
 		// A system group of their own, so the rays aren't filtered out as part of anything they pass
 		RE::CFilter filter{};
-		filter.SetSystemGroup(RE::bhkCollisionFilter::GetSingleton()->GetNewSystemGroup());
+		filter.SetSystemGroup(collisionFilter->GetNewSystemGroup());
 		filter.SetCollisionLayer(RAY_LAYER);
 
 		Set<const RE::TESObjectREFR*> either;
@@ -537,15 +548,20 @@ namespace
 			}
 		};
 
+		RE::BSReadLockGuard lock(world->worldLock);
 		for (const auto& target : body.targets) {
-			CastRay(*world, filter, view.eye, StopBefore(view, body, target), [&](RE::TESObjectREFR* ref) { add(sight.hits, ref); });
+			CastRayLocked(*havok, filter, view.eye, StopBefore(view, body, target), [&](RE::TESObjectREFR* ref) { add(sight.hits, ref); });
+
+			if (!needWide) {
+				continue;
+			}
 
 			// Outwards from the body's middle, across the view
 			RE::NiPoint3 out = target - center;
 			out = out - view.forward * out.Dot(view.forward);
 			const float length = out.Length();
 			out = length > 1.0f ? out / length : view.up;
-			CastRay(*world, filter, view.eye, StopBefore(view, body, target + out * HOLD_MARGIN), [&](RE::TESObjectREFR* ref) { add(sight.wide, ref); });
+			CastRayLocked(*havok, filter, view.eye, StopBefore(view, body, target + out * HOLD_MARGIN), [&](RE::TESObjectREFR* ref) { add(sight.wide, ref); });
 		}
 		return sight;
 	}
@@ -668,16 +684,17 @@ namespace
 		return &ref == RE::PlayerCharacter::GetSingleton() ? ref.Get3D(false) : ref.Get3D();
 	}
 
-	// The particle system a flame spot is drawn by, read by offset, as CommonLib's cross-version layout doesn't give it
+	// The particle system a flame spot is drawn by, read by verified runtime offset
+	// (CommonLib's BSValueNode::VALUE_NODE_RUNTIME_DATA omits RUNTIME_DATA_CONTENT under SKYRIM_CROSS_VR)
 	RE::NiAVObject* FlameOf(RE::BSValueNode& a_spot)
 	{
 		const std::uintptr_t offset = REL::Module::IsVR() ? 0x158 : 0x130;
 		return reinterpret_cast<RE::NiPointer<RE::NiAVObject>*>(reinterpret_cast<std::uintptr_t>(&a_spot) + offset)->get();
 	}
 
-	void FindFlameSpots(RE::NiAVObject* object, std::vector<RE::NiPointer<RE::BSValueNode>>& spots)
+	void FindFlameSpots(RE::NiAVObject* object, std::vector<RE::NiPointer<RE::BSValueNode>>& spots, int depth = 0)
 	{
-		if (!object) {
+		if (!object || depth >= kMaxSceneDepth) {
 			return;
 		}
 		if (auto* spot = netimmerse_cast<RE::BSValueNode*>(object); spot && FlameOf(*spot)) {
@@ -685,13 +702,16 @@ namespace
 		}
 		if (auto* node = object->AsNode()) {
 			for (const auto& child : node->GetChildren()) {
-				FindFlameSpots(child.get(), spots);
+				FindFlameSpots(child.get(), spots, depth + 1);
 			}
 		}
 	}
 
 	const std::vector<RE::NiPointer<RE::BSValueNode>>& FlameSpotsOf(RE::TESObjectREFR& ref, RE::NiAVObject& root)
 	{
+		if (flameSpots.size() >= kMaxFlameEntries && !flameSpots.contains(ref.GetFormID())) {
+			flameSpots.clear();
+		}
 		auto& entry = flameSpots[ref.GetFormID()];
 		if (entry.root.get() != &root) {
 			entry.root = RE::NiPointer<RE::NiAVObject>(&root);  // releases the old root
@@ -701,9 +721,9 @@ namespace
 		return entry.spots;
 	}
 
-	bool HasLight(RE::NiAVObject* object)
+	bool HasLight(RE::NiAVObject* object, int depth = 0)
 	{
-		if (!object) {
+		if (!object || depth >= kMaxSceneDepth) {
 			return false;
 		}
 		if (netimmerse_cast<RE::NiLight*>(object)) {
@@ -711,7 +731,7 @@ namespace
 		}
 
 		auto* node = object->AsNode();
-		return node && std::ranges::any_of(node->GetChildren(), [](const auto& child) { return HasLight(child.get()); });
+		return node && std::ranges::any_of(node->GetChildren(), [&](const auto& child) { return HasLight(child.get(), depth + 1); });
 	}
 
 	// Only what isn't culled already, as another mod's hide is theirs to bring back
@@ -785,7 +805,7 @@ namespace
 			wasHiddenFlame.insert(entry.drawn.get());
 		}
 
-		const SightHits sight = CastSightLines(subject, *view, *body);
+		const SightHits sight = CastSightLines(subject, *view, *body, !hidden.empty());
 
 		std::vector<RE::TESObjectREFR*> blocking;
 		std::vector<Piece> pieces;
@@ -822,6 +842,9 @@ namespace
 
 			for (const auto& spot : FlameSpotsOf(ref, *root)) {
 				RE::NiAVObject* drawn = FlameOf(*spot);
+				if (!drawn) {
+					continue;
+				}
 				const float margin = wasHiddenFlame.contains(drawn) ? HOLD_MARGIN : 0.0f;
 				if (std::ranges::find(flames, drawn) == flames.end() &&
 					IsInTheWay(Measure(SphereAt(spot->world.translate, EFFECT_RADIUS), *view, *body), *view, *body, margin)) {
@@ -845,7 +868,7 @@ namespace
 				continue;
 			}
 			for (const auto& spot : FlameSpotsOf(*blocking[i], *root)) {
-				if (RE::NiAVObject* drawn = FlameOf(*spot); std::ranges::find(flames, drawn) == flames.end()) {
+				if (RE::NiAVObject* drawn = FlameOf(*spot); drawn && std::ranges::find(flames, drawn) == flames.end()) {
 					flames.push_back(drawn);
 				}
 			}
@@ -858,7 +881,7 @@ namespace
 			}
 		}
 		for (auto* drawn : flames) {
-			if (!drawn->GetAppCulled()) {
+			if (drawn && !drawn->GetAppCulled()) {
 				drawn->SetAppCulled(true);
 				hiddenFlames.push_back({ RE::NiPointer<RE::NiAVObject>(drawn) });
 			}
@@ -877,6 +900,9 @@ namespace
 		});
 
 		std::erase_if(hiddenFlames, [&](HiddenFlame& entry) {
+			if (!entry.drawn) {
+				return true;
+			}
 			if (!Settled(entry.clearFor, std::ranges::find(flames, entry.drawn.get()) != flames.end(), elapsed) || !settling) {
 				return false;
 			}
@@ -885,7 +911,7 @@ namespace
 		});
 	}
 
-	void RestoreAll()
+	void RestoreAllLocked()
 	{
 		for (const auto& entry : hidden) {
 			if (entry.node) {
@@ -895,7 +921,9 @@ namespace
 		hidden.clear();
 
 		for (const auto& entry : hiddenFlames) {
-			entry.drawn->SetAppCulled(false);
+			if (entry.drawn) {
+				entry.drawn->SetAppCulled(false);
+			}
 		}
 		hiddenFlames.clear();
 
@@ -914,9 +942,11 @@ namespace Obstructions
 			return;
 		}
 
+		std::scoped_lock lock(g_lock);
+
 		// Another owner starts from a clean scene
 		if (a_owner != owner) {
-			RestoreAll();
+			RestoreAllLocked();
 			owner = a_owner;
 		}
 
@@ -933,38 +963,55 @@ namespace Obstructions
 
 	void Restore(const void* a_owner)
 	{
+		std::scoped_lock lock(g_lock);
 		if (a_owner && a_owner == owner) {
-			RestoreAll();
+			RestoreAllLocked();
 			owner = nullptr;
 		}
 	}
 
+	void ResetAll()
+	{
+		std::scoped_lock lock(g_lock);
+		RestoreAllLocked();
+		owner = nullptr;
+	}
+
 	void Hand(const void* a_from, const void* a_to)
 	{
+		std::scoped_lock lock(g_lock);
 		if (a_from && a_from == owner)
 			owner = a_to;
 	}
 
 	const void* OwnerOf(const char* a_plugin)
 	{
+		if (!a_plugin) {
+			return nullptr;
+		}
+		static std::mutex                       namesLock;
 		static std::set<std::string, std::less<>> names;
-		return a_plugin ? &*names.emplace(a_plugin).first : nullptr;
+		std::scoped_lock                        lock(namesLock);
+		return &*names.emplace(a_plugin).first;
 	}
 
 	bool IsLineClear(RE::TESObjectREFR* a_around, const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, std::span<const RE::TESObjectREFR* const> a_ignore)
 	{
-		auto* cell  = a_around ? a_around->GetParentCell() : nullptr;
-		auto* world = cell ? cell->GetbhkWorld() : nullptr;
-		if (!world) {
+		auto* cell            = a_around ? a_around->GetParentCell() : nullptr;
+		auto* world           = cell ? cell->GetbhkWorld() : nullptr;
+		auto* havok           = world ? world->GetWorld1() : nullptr;
+		auto* collisionFilter = RE::bhkCollisionFilter::GetSingleton();
+		if (!world || !havok || !collisionFilter) {
 			return true;
 		}
 
 		RE::CFilter filter{};
-		filter.SetSystemGroup(RE::bhkCollisionFilter::GetSingleton()->GetNewSystemGroup());
+		filter.SetSystemGroup(collisionFilter->GetNewSystemGroup());
 		filter.SetCollisionLayer(RAY_LAYER);
 
-		bool clear = true;
-		CastRay(*world, filter, a_from, a_to, [&](RE::TESObjectREFR* a_ref) {
+		bool                clear = true;
+		RE::BSReadLockGuard lock(world->worldLock);
+		CastRayLocked(*havok, filter, a_from, a_to, [&](RE::TESObjectREFR* a_ref) {
 			if (std::ranges::find(a_ignore, a_ref) == a_ignore.end()) {
 				clear = false;
 			}

@@ -7,13 +7,15 @@ namespace Utils
 		if (!dest || !source || destSize == 0)
 			return;
 
-		std::string path(source);
+		static const boost::regex kSlashRun("/+|\\\\+");
+		static const boost::regex kLeadingSlash("^\\\\+");
+		static const boost::regex kAssetPrefix(R"(.*?[^\s]textures\\|^textures\\|.*?[^\s]meshes\\|^meshes\\)", boost::regex::icase);
 
-		path = clib_util::string::tolower(path);
+		std::string path = clib_util::string::tolower(source);
 
-		path = boost::regex_replace(path, boost::regex("/+|\\\\+"), "\\");
-		path = boost::regex_replace(path, boost::regex("^\\\\+"), "");
-		path = boost::regex_replace(path, boost::regex(R"(.*?[^\s]textures\\|^textures\\|.*?[^\s]meshes\\|^meshes\\)", boost::regex::icase), "");
+		path = boost::regex_replace(path, kSlashRun, "\\");
+		path = boost::regex_replace(path, kLeadingSlash, "");
+		path = boost::regex_replace(path, kAssetPrefix, "");
 
 		strncpy_s(dest, destSize, path.c_str(), _TRUNCATE);
 	}
@@ -21,37 +23,38 @@ namespace Utils
 	inline std::vector<std::string> GetDirectoryFiles(const fs::path& a_path, const std::string& a_ext = ".ini", bool a_recursive = false, bool a_createIfMissing = false)
 	{
 		std::vector<std::string> files;
+		std::error_code          ec;
 
-		if (!fs::exists(a_path)) {
+		if (!fs::exists(a_path, ec) || ec) {
 			if (a_createIfMissing) {
-				try {
-					fs::create_directories(a_path);
-				} catch (...) {
+				fs::create_directories(a_path, ec);
+				if (ec)
 					return files;
-				}
 			} else {
 				return files;
 			}
 		}
 
-		auto options = fs::directory_options::skip_permission_denied;
+		const std::string lowerExt = clib_util::string::tolower(a_ext);
+		const auto        options  = fs::directory_options::skip_permission_denied;
 
 		auto process_entry = [&](const fs::directory_entry& entry) {
-			if (entry.is_regular_file()) {
-				auto path = entry.path();
-				if (a_ext.empty() || path.extension().string() == a_ext) {
+			std::error_code entryEc;
+			if (entry.is_regular_file(entryEc) && !entryEc) {
+				const auto path = entry.path();
+				if (lowerExt.empty() || clib_util::string::tolower(path.extension().string()) == lowerExt) {
 					files.push_back(path.filename().string());
 				}
 			}
 		};
 
 		if (a_recursive) {
-			for (const auto& entry : fs::recursive_directory_iterator(a_path, options)) {
-				process_entry(entry);
+			for (fs::recursive_directory_iterator it(a_path, options, ec), end; !ec && it != end; it.increment(ec)) {
+				process_entry(*it);
 			}
 		} else {
-			for (const auto& entry : fs::directory_iterator(a_path, options)) {
-				process_entry(entry);
+			for (fs::directory_iterator it(a_path, options, ec), end; !ec && it != end; it.increment(ec)) {
+				process_entry(*it);
 			}
 		}
 
@@ -64,12 +67,16 @@ namespace Utils
 
 	inline std::optional<std::string> FindFileRecursive(const fs::path& a_dir, const std::string& a_file)
 	{
-		if (!fs::exists(a_dir))
+		std::error_code ec;
+		if (!fs::exists(a_dir, ec) || ec)
 			return std::nullopt;
-		auto options = fs::directory_options::skip_permission_denied;
-		for (const auto& entry : fs::recursive_directory_iterator(a_dir, options)) {
-			if (entry.is_regular_file() && entry.path().filename().string() == a_file) {
-				return entry.path().string();
+		const std::string lowerTarget = clib_util::string::tolower(a_file);
+		const auto        options     = fs::directory_options::skip_permission_denied;
+		for (fs::recursive_directory_iterator it(a_dir, options, ec), end; !ec && it != end; it.increment(ec)) {
+			std::error_code entryEc;
+			if (it->is_regular_file(entryEc) && !entryEc &&
+				clib_util::string::tolower(it->path().filename().string()) == lowerTarget) {
+				return it->path().string();
 			}
 		}
 		return std::nullopt;

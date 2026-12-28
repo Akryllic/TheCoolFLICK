@@ -13,7 +13,8 @@ namespace Translation
 
 	void Manager::LoadCustomTranslation(std::string_view a_name)
 	{
-		if (a_name.empty())
+		if (a_name.empty() || a_name.find("..") != std::string_view::npos ||
+			a_name.find('/') != std::string_view::npos || a_name.find('\\') != std::string_view::npos)
 			return;
 
 		// Construct path: Data\Interface\Translations\{NAME}_{LANG}.txt
@@ -22,8 +23,9 @@ namespace Translation
 
 		if (!ParseFile(path)) {
 			// Fallback to ENGLISH if specific language fails
-			fs::path fallback{ std::format(R"(Data\Interface\Translations\{}_ENGLISH.txt)", a_name) };
-			if (fs::exists(fallback)) {
+			fs::path        fallback{ std::format(R"(Data\Interface\Translations\{}_ENGLISH.txt)", a_name) };
+			std::error_code ec;
+			if (fs::exists(fallback, ec) && !ec) {
 				logger::info("Failed to load translation file in {}, loading default ENGLISH file...", path.string());
 				ParseFile(fallback);
 			} else {
@@ -34,7 +36,8 @@ namespace Translation
 
 	bool Manager::ParseFile(const fs::path& a_path)
 	{
-		if (!fs::exists(a_path)) {
+		std::error_code ec;
+		if (!fs::exists(a_path, ec) || ec) {
 			return false;
 		}
 
@@ -49,10 +52,11 @@ namespace Translation
 		std::streamsize size = file.tellg();
 		file.seekg(0, std::ios::beg);
 
-		if (size < 2)
-			return false;  // Too small for BOM
+		constexpr std::streamsize kMaxTranslationBytes = 32 * 1024 * 1024;
+		if (size < 2 || size > kMaxTranslationBytes)
+			return false;
 
-		std::vector<char> buffer(size);
+		std::vector<char> buffer(static_cast<std::size_t>(size));
 		if (!file.read(buffer.data(), size))
 			return false;
 

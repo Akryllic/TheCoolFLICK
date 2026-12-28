@@ -12,6 +12,9 @@ namespace Obstructions
 	// Brings back what the owner hid. Safe to call any time
 	void Restore(const void* a_owner);
 
+	// Brings back everything hidden by any owner and clears caches before a save loads
+	void ResetAll();
+
 	// What one owner hid is the other's now, kept hidden, for a camera session carrying on another's view
 	void Hand(const void* a_from, const void* a_to);
 

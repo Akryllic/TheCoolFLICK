@@ -1,8 +1,15 @@
+#include "FUCK-Man.h"
+
 #include "System/ItemPreview.h"
 
 namespace
 {
 	using FUCK::ItemMenus;
+
+	std::uint8_t MaskOf(ItemMenus a_menus) noexcept
+	{
+		return static_cast<std::uint8_t>(a_menus);
+	}
 
 	// each plugin's ask, and every plugin's together
 	struct Asks
@@ -23,12 +30,13 @@ namespace
 		}
 	};
 
-	Asks previewAsks;
-	Asks cardAsks;
-
-	// a 3D hide let go of with nothing loaded, in these menus, so the card's held hidden with it till the next item's asked for (LoadItem,
-	// UpdateItem3D), as the two would come back together
-	ItemMenus awaiting = ItemMenus::kNone;
+	std::mutex                g_lock;
+	Asks                      previewAsks;
+	Asks                      cardAsks;
+	std::atomic<std::uint8_t> g_previewMask{ 0 };
+	std::atomic<std::uint8_t> g_cardMask{ 0 };
+	std::atomic<std::uint8_t> g_awaitingMask{ 0 };
+	std::once_flag            g_installOnce;
 
 	// the item menu open, as the magic menu can be open over the inventory's own load. none at a bench, whose 3D is its own
 	ItemMenus OpenMenu()
@@ -62,16 +70,20 @@ namespace
 			models->UnloadInventoryItem();
 	}
 
-	// Replaces the menus' item load, so nothing loads while hidden. Installed on first use, leaving the game's own load till then.
+	// Replaces the menus' item load, so nothing loads while hidden.
 	// Thank you myztikrice, from Show Player in Menus
 	struct LoadItem
 	{
 		static void thunk(RE::Inventory3DManager* a_this, RE::InventoryEntryData* a_entry)
 		{
+			if (!a_this)
+				return;
+
 			auto object = a_entry ? a_entry->object : nullptr;  // Not GetObject(), which windows.h renames
-			awaiting    = ItemMenus::kNone;
-			// the item menus' own, as the magic menu loads its spells its own way (MagicAccept)
-			if (!object || previewAsks.menus & ItemMenus::kItems) {
+			g_awaitingMask.store(0, std::memory_order_relaxed);
+			const auto open = OpenMenu();
+			// Respect CraftingMenu exemption via OpenMenu(), and skip loading when hidden for the active menu
+			if (!object || (g_previewMask.load(std::memory_order_relaxed) & MaskOf(open)) != 0) {
 				a_this->UnloadInventoryItem();
 				return;
 			}
@@ -82,10 +94,6 @@ namespace
 
 		static void Install()
 		{
-			static bool installed = false;
-			if (std::exchange(installed, true))
-				return;
-
 			REL::Relocation<std::uintptr_t> target{ RELOCATION_ID(50884, 51757) };
 			SKSE::GetTrampoline().write_branch<5>(target.address(), thunk);
 			logger::info("Installed item preview hook");
@@ -101,6 +109,14 @@ namespace
 		bool              moreHUDHidden = false;
 		bool              cardFaded     = false;  // faded out here, so faded back in for SkyUI's prompts
 
+		void Reset()
+		{
+			view          = nullptr;
+			cardHidden    = false;
+			moreHUDHidden = false;
+			cardFaded     = false;
+		}
+
 		// shown again once the next item's loaded, so it comes back with it, unless its 3D is hidden still. a spell's loads apart, so
 		// there's nothing to wait for
 		void Hold(RE::GFxMovieView* a_view, ItemMenus a_menu)
@@ -112,19 +128,20 @@ namespace
 				cardFaded     = false;
 			}
 
-			const bool hide = (cardAsks.menus & a_menu) || (awaiting & a_menu);
-			const bool wait = a_menu == ItemMenus::kItems && !(previewAsks.menus & a_menu);
+			const auto mask = MaskOf(a_menu);
+			const bool hide = ((g_cardMask.load(std::memory_order_relaxed) | g_awaitingMask.load(std::memory_order_relaxed)) & mask) != 0;
+			const bool wait = a_menu == ItemMenus::kItems && (g_previewMask.load(std::memory_order_relaxed) & mask) == 0;
 			if (!view || (!hide && ((!cardHidden && !moreHUDHidden) || (wait && !IsItemLoaded()))))
 				return;
 
-			const auto setVisible = [](RE::GFxValue& a_clip, bool& a_hidden, bool hide) {
+			const auto setVisible = [](RE::GFxValue& a_clip, bool& a_hidden, bool a_hide) {
 				RE::GFxValue::DisplayInfo info;
 				a_clip.GetDisplayInfo(&info);
-				if (hide && info.GetVisible()) {
+				if (a_hide && info.GetVisible()) {
 					info.SetVisible(false);
 					a_clip.SetDisplayInfo(info);
 					a_hidden = true;
-				} else if (!hide && a_hidden) {
+				} else if (!a_hide && a_hidden) {
 					info.SetVisible(true);
 					a_clip.SetDisplayInfo(info);
 					a_hidden = false;
@@ -143,15 +160,17 @@ namespace
 			} else if (view->GetVariable(&card, "_root.Menu_mc.ItemCard_mc") && card.IsDisplayObject()) {
 				setVisible(card, cardHidden, hideCard);
 			}
-			if (hideCard && card.IsDisplayObject()) {
+			if (hideCard && !cardFaded && card.IsDisplayObject()) {
 				card.Invoke("FadeOutCard");
 				RE::GFxValue faded{ false };
 				view->SetVariable("_root.Menu_mc._bItemCardFadedIn", faded, RE::GFxMovie::SetVarType::kNormal);
 				cardFaded = true;
-			} else if (hide && cardFaded && card.IsDisplayObject()) {
-				card.Invoke("FadeInCard");
-				RE::GFxValue faded{ true };
-				view->SetVariable("_root.Menu_mc._bItemCardFadedIn", faded, RE::GFxMovie::SetVarType::kNormal);
+			} else if (!hideCard && cardFaded && card.IsDisplayObject()) {
+				if (hide) {
+					card.Invoke("FadeInCard");
+					RE::GFxValue faded{ true };
+					view->SetVariable("_root.Menu_mc._bItemCardFadedIn", faded, RE::GFxMovie::SetVarType::kNormal);
+				}
 				cardFaded = false;
 			}
 
@@ -160,7 +179,13 @@ namespace
 				setVisible(moreHUD, moreHUDHidden, hide);
 		}
 	};
-	Cards cards;
+	// Track items and magic menus independently so opening MagicMenu over InventoryMenu does not thrash cached view state
+	Cards cardsByMenu[2];
+
+	Cards& CardsFor(ItemMenus a_menu)
+	{
+		return cardsByMenu[a_menu == ItemMenus::kMagic ? 1 : 0];
+	}
 
 	// The magic menu loads a spell's 3D apart from the item load, when its list asks for it on a hover. Its own handling runs even while
 	// hidden, as plugins can follow the hover through it, with the spell let go after it and again as the menus draw (PostDisplay),
@@ -174,10 +199,10 @@ namespace
 
 		static void UpdateItem3D(const RE::FxDelegateArgs& a_params)
 		{
-			awaiting &= static_cast<ItemMenus>(~static_cast<int>(ItemMenus::kMagic));
+			g_awaitingMask.fetch_and(static_cast<std::uint8_t>(~MaskOf(ItemMenus::kMagic)), std::memory_order_relaxed);
 			if (original)
 				original(a_params);
-			if (previewAsks.menus & ItemMenus::kMagic)
+			if ((g_previewMask.load(std::memory_order_relaxed) & MaskOf(ItemMenus::kMagic)) != 0)
 				UnloadItem();
 		}
 
@@ -215,9 +240,9 @@ namespace
 
 			constexpr auto menu = std::is_same_v<T, RE::MagicMenu> ? ItemMenus::kMagic : ItemMenus::kItems;
 			// one loaded before it was hidden
-			if (previewAsks.menus & menu)
+			if ((g_previewMask.load(std::memory_order_relaxed) & MaskOf(menu)) != 0)
 				UnloadItem();
-			cards.Hold(a_this->uiMovie.get(), menu);
+			CardsFor(menu).Hold(a_this->uiMovie.get(), menu);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 		static inline constexpr std::size_t            idx{ 0x05 };
@@ -230,7 +255,8 @@ namespace
 	{
 		static void thunk(T* a_this)
 		{
-			if (previewAsks.menus & OpenMenu())
+			const auto mask = g_previewMask.load(std::memory_order_relaxed);
+			if (mask != 0 && (mask & MaskOf(OpenMenu())) != 0)
 				UnloadItem();
 			func(a_this);
 		}
@@ -238,43 +264,70 @@ namespace
 		static inline constexpr std::size_t            idx{ 0x06 };
 	};
 
-	void InstallMenuHooks()
+	void InstallAllHooks()
 	{
-		static bool installed = false;
-		if (std::exchange(installed, true))
-			return;
-
-		stl::write_vfunc<RE::InventoryMenu, AdvanceMovie<RE::InventoryMenu>>();
-		stl::write_vfunc<RE::BarterMenu, AdvanceMovie<RE::BarterMenu>>();
-		stl::write_vfunc<RE::ContainerMenu, AdvanceMovie<RE::ContainerMenu>>();
-		stl::write_vfunc<RE::GiftMenu, AdvanceMovie<RE::GiftMenu>>();
-		stl::write_vfunc<RE::MagicMenu, AdvanceMovie<RE::MagicMenu>>();
-		stl::write_vfunc<RE::MagicMenu, MagicAccept>();
-		stl::write_vfunc<RE::InventoryMenu, PostDisplay<RE::InventoryMenu>>();
-		stl::write_vfunc<RE::MagicMenu, PostDisplay<RE::MagicMenu>>();
-		logger::info("Installed item menu hooks");
+		std::call_once(g_installOnce, []() {
+			LoadItem::Install();
+			stl::write_vfunc<RE::InventoryMenu, AdvanceMovie<RE::InventoryMenu>>();
+			stl::write_vfunc<RE::BarterMenu, AdvanceMovie<RE::BarterMenu>>();
+			stl::write_vfunc<RE::ContainerMenu, AdvanceMovie<RE::ContainerMenu>>();
+			stl::write_vfunc<RE::GiftMenu, AdvanceMovie<RE::GiftMenu>>();
+			stl::write_vfunc<RE::MagicMenu, AdvanceMovie<RE::MagicMenu>>();
+			stl::write_vfunc<RE::MagicMenu, MagicAccept>();
+			stl::write_vfunc<RE::InventoryMenu, PostDisplay<RE::InventoryMenu>>();
+			stl::write_vfunc<RE::MagicMenu, PostDisplay<RE::MagicMenu>>();
+			logger::info("Installed item menu hooks");
+		});
 	}
 }
 
 namespace ItemPreview
 {
+	void Install()
+	{
+		InstallAllHooks();
+	}
+
+	void OnPreLoadGame()
+	{
+		g_awaitingMask.store(0, std::memory_order_relaxed);
+		for (auto& c : cardsByMenu)
+			c.Reset();
+	}
+
 	void SetHidden(const char* a_plugin, ItemMenus a_preview, ItemMenus a_card)
 	{
 		if (!a_plugin)
 			return;
 
-		if (a_preview != ItemMenus::kNone)
-			LoadItem::Install();
-		if (a_preview != ItemMenus::kNone || a_card != ItemMenus::kNone)
-			InstallMenuHooks();
+		InstallAllHooks();
 
-		const auto open      = OpenMenu();
-		const bool wasHidden = previewAsks.menus & open;
-		previewAsks.Set(a_plugin, a_preview);
-		cardAsks.Set(a_plugin, a_card);
-		if (previewAsks.menus & open)
-			UnloadItem();
-		else if (wasHidden && !IsItemLoaded())
-			awaiting |= open;
+		std::uint8_t prevMask = 0;
+		std::uint8_t nextMask = 0;
+		{
+			std::scoped_lock lock(g_lock);
+			prevMask = MaskOf(previewAsks.menus);
+			previewAsks.Set(a_plugin, a_preview);
+			cardAsks.Set(a_plugin, a_card);
+			nextMask = MaskOf(previewAsks.menus);
+			g_previewMask.store(nextMask, std::memory_order_release);
+			g_cardMask.store(MaskOf(cardAsks.menus), std::memory_order_release);
+		}
+
+		const auto applyOnMainThread = [prevMask, nextMask]() {
+			const auto open     = OpenMenu();
+			const auto openMask = MaskOf(open);
+			if ((nextMask & openMask) != 0) {
+				UnloadItem();
+			} else if ((prevMask & openMask) != 0 && !IsItemLoaded()) {
+				g_awaitingMask.fetch_or(openMask, std::memory_order_relaxed);
+			}
+		};
+
+		if (FUCKMan::GetSingleton()->IsOnMainThread()) {
+			applyOnMainThread();
+		} else if (auto* task = SKSE::GetTaskInterface()) {
+			task->AddTask(applyOnMainThread);
+		}
 	}
 }
